@@ -360,10 +360,29 @@ bit and sees `NONE`, as before, so nothing changes there.
 
 **Retire when:** never, while this fork indexes a BLAKE2b chain; upstream electrs has no BLAKE2b.
 
+## 0020 — read only the mempool entry fields electrs uses
+
+`bitcoincore_rpc::json::GetMempoolEntryResult` requires `bip125-replaceable`, which Bitcoin Core 32
+returns only under `-deprecatedrpc=bip125` (bitcoin#34911). Against Core 32 every `getmempoolentry`
+result failed to parse and was dropped at debug level, so electrs served an empty mempool: no
+unconfirmed history and an empty fee histogram, with nothing in the log at the default level. Knots 29
+still sends the field and was unaffected.
+
+electrs now deserializes its own `MempoolEntry` with the three fields it reads (`vsize`, `fees.base`,
+`depends`). `vsize` is marked deprecated in Core 32 too, so `weight` stands in for it. An entry that does
+not parse gets one warning per process; an RPC error (the transaction left the mempool between the two
+calls) stays at debug. Verified against a Core 32.1 regtest node with three transactions in its mempool:
+the fee histogram was empty before and holds all three after.
+
+A removed field breaks a consumer that never read it, so read only what is used.
+
+**Retire when:** electrs moves to a `bitcoincore-rpc` whose entry type no longer requires the field, or
+to 0.12, which has its own mempool code.
+
 ## What has tests, and what does not
 
 Each patch carries its own, and every patch in the set builds and passes standalone — 50 tests at
-`0012`, 55 at `0013`, 60 at `0014`, 68 at `0015`, 74 at `0016`, 75 at `0017`, 77 at `0018`, 79 at `0019`. The ones worth knowing about:
+`0012`, 55 at `0013`, 60 at `0014`, 68 at `0015`, 74 at `0016`, 75 at `0017`, 77 at `0018`, 79 at `0019`, 82 at `0020`. The ones worth knowing about:
 
 | area | covered by |
 | --- | --- |

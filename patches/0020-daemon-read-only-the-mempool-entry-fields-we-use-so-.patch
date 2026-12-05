@@ -1,0 +1,195 @@
+From e0dec3bd29ff901c7da38a047e1eae724744c8a5 Mon Sep 17 00:00:00 2001
+From: Paul Lamb <paul@paulscode.com>
+Date: Sat, 5 Dec 2026 11:34:35 -0600
+Subject: [PATCH 20/20] daemon: read only the mempool entry fields we use, so
+ Core 32 is not an empty mempool
+
+bitcoincore_rpc::json::GetMempoolEntryResult requires `bip125-replaceable`,
+which Bitcoin Core 32 returns only under -deprecatedrpc=bip125 (bitcoin#34911).
+Against Core 32 every getmempoolentry result failed to parse, was dropped at
+debug level, and electrs served an empty mempool: no unconfirmed history, an
+empty fee histogram.
+
+Read our own MempoolEntry with the three fields electrs uses (vsize, fees.base,
+depends). vsize is deprecated in Core 32 as well, so weight stands in for it.
+An entry that does not parse now gets one warning per process; an RPC error
+(the transaction left the mempool) stays at debug.
+
+Tested against a Bitcoin Core 32.1 regtest node with three transactions in the
+mempool: before, the fee histogram is empty; after, it holds all three (423 vB).
+---
+ src/daemon.rs  | 123 ++++++++++++++++++++++++++++++++++++++++++++-----
+ src/mempool.rs |   2 +-
+ 2 files changed, 113 insertions(+), 12 deletions(-)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index d469a04..3dc5020 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -854,18 +854,32 @@ impl Daemon {
+             .context("failed to get mempool txids")
+     }
+ 
+-    pub(crate) fn get_mempool_entries(
+-        &self,
+-        txids: &[Txid],
+-    ) -> Result<Vec<Option<json::GetMempoolEntryResult>>> {
+-        let results = batch_request(self.rpc.get().get_jsonrpc_client(), "getmempoolentry", txids)?;
++    pub(crate) fn get_mempool_entries(&self, txids: &[Txid]) -> Result<Vec<Option<MempoolEntry>>> {
++        let results = batch_request(
++            self.rpc.get().get_jsonrpc_client(),
++            "getmempoolentry",
++            txids,
++        )?;
+         Ok(results
+             .into_iter()
+-            .map(|r| match r?.result::<json::GetMempoolEntryResult>() {
+-                Ok(entry) => Some(entry),
+-                Err(err) => {
+-                    debug!("failed to get mempool entry: {}", err); // probably due to RBF
+-                    None
++            .map(|r| {
++                let response = r?;
++                if let Some(err) = &response.error {
++                    // The transaction left the mempool between the two calls,
++                    // usually because it was replaced or mined.
++                    debug!("failed to get mempool entry: {:?}", err);
++                    return None;
++                }
++                match response.result::<MempoolEntry>() {
++                    Ok(entry) if entry.vsize().is_some() => Some(entry),
++                    Ok(_) => {
++                        warn_mempool_entry_once("it has neither vsize nor weight");
++                        None
++                    }
++                    Err(err) => {
++                        warn_mempool_entry_once(&err.to_string());
++                        None
++                    }
+                 }
+             })
+             .collect())
+@@ -1167,6 +1181,50 @@ pub(crate) fn extract_bitcoind_error(err: &bitcoincore_rpc::Error) -> Option<&Rp
+     }
+ }
+ 
++/// The fields of a `getmempoolentry` result that electrs uses, and no others.
++///
++/// `bitcoincore_rpc::json::GetMempoolEntryResult` requires every field the node
++/// has ever returned, among them `bip125-replaceable`, which Bitcoin Core 32
++/// returns only under `-deprecatedrpc=bip125`. Against such a node every entry
++/// failed to parse, was dropped at debug level, and the mempool looked empty.
++/// Reading only what is used keeps a removed field we never read from doing that
++/// again. `vsize` is marked deprecated in Core 32 too, so `weight` stands in for it.
++#[derive(Debug, Deserialize)]
++pub(crate) struct MempoolEntry {
++    #[serde(default, alias = "size")]
++    vsize: Option<u64>,
++    #[serde(default)]
++    weight: Option<u64>,
++    pub(crate) fees: MempoolEntryFees,
++    pub(crate) depends: Vec<Txid>,
++}
++
++#[derive(Debug, Deserialize)]
++pub(crate) struct MempoolEntryFees {
++    #[serde(with = "bitcoin::amount::serde::as_btc")]
++    pub(crate) base: Amount,
++}
++
++impl MempoolEntry {
++    pub(crate) fn vsize(&self) -> Option<u64> {
++        self.vsize.or(self.weight.map(|w| w.div_ceil(4)))
++    }
++}
++
++/// A `getmempoolentry` result that does not parse means the node's RPC changed
++/// shape, not that one transaction went away, so it is worth a warning. Once per
++/// process, since the mempool is re-polled every few seconds.
++fn warn_mempool_entry_once(reason: &str) {
++    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if !WARNED.swap(true, Ordering::Relaxed) {
++        warn!(
++            "a getmempoolentry result from the node could not be read ({}); \
++             transactions it describes are left out of the mempool",
++            reason
++        );
++    }
++}
++
+ fn batch_request<T>(
+     client: &jsonrpc::Client,
+     name: &str,
+@@ -1209,7 +1267,7 @@ mod tests {
+         assert_eq!(p2p_services("not hex"), p2p::ServiceFlags::NONE);
+     }
+ 
+-    use super::{BlockHeaderHeight, BlockTxids, BlockchainInfo};
++    use super::{Amount, BlockHeaderHeight, BlockTxids, BlockchainInfo, MempoolEntry};
+ 
+     /// A Knots node on a BLAKE2b chain omits `difficulty` entirely (knots#420). Deserializing
+     /// through `bitcoincore-rpc`'s own type fails here, which is what took indexers down when
+@@ -1865,4 +1923,47 @@ mod tests {
+         let info: BlockchainInfo = serde_json::from_str(json).expect("must parse minimal");
+         assert_eq!(info.prune_height.unwrap_or(0), 0);
+     }
++
++    /// Bitcoin Core 32.1 without `-deprecatedrpc=bip125`: no `bip125-replaceable`,
++    /// plus the new `chunkweight` and `fees.chunk`.
++    #[test]
++    fn mempool_entry_from_core_32() {
++        let json = r#"{
++            "vsize": 141, "weight": 561, "time": 1796181264, "height": 983226,
++            "descendantcount": 1, "descendantsize": 141, "ancestorcount": 2, "ancestorsize": 282,
++            "chunkweight": 1122,
++            "wtxid": "0000000000000000000000000000000000000000000000000000000000000002",
++            "fees": {"base": 0.00000282, "modified": 0.00000282, "ancestor": 0.00000564,
++                     "descendant": 0.00000282, "chunk": 0.00000564},
++            "depends": ["0000000000000000000000000000000000000000000000000000000000000003"],
++            "spentby": [], "unbroadcast": false
++        }"#;
++        let entry: MempoolEntry = serde_json::from_str(json).expect("must parse");
++        assert_eq!(entry.vsize(), Some(141));
++        assert_eq!(entry.fees.base, Amount::from_sat(282));
++        assert_eq!(entry.depends.len(), 1);
++    }
++
++    /// Earlier nodes, Knots 29 among them, still send `bip125-replaceable`.
++    #[test]
++    fn mempool_entry_with_bip125() {
++        let json = r#"{
++            "vsize": 110, "weight": 437, "time": 1, "height": 2,
++            "descendantcount": 1, "descendantsize": 110, "ancestorcount": 1, "ancestorsize": 110,
++            "wtxid": "0000000000000000000000000000000000000000000000000000000000000002",
++            "fees": {"base": 0.0000011, "modified": 0.0000011, "ancestor": 0.0000011, "descendant": 0.0000011},
++            "depends": [], "spentby": [], "bip125-replaceable": true, "unbroadcast": false
++        }"#;
++        let entry: MempoolEntry = serde_json::from_str(json).expect("must parse");
++        assert_eq!(entry.vsize(), Some(110));
++        assert!(entry.depends.is_empty());
++    }
++
++    /// If `vsize` goes the way of `bip125-replaceable`, `weight` stands in for it.
++    #[test]
++    fn mempool_entry_with_weight_only() {
++        let json = r#"{"weight": 437, "fees": {"base": 0.0000011}, "depends": []}"#;
++        let entry: MempoolEntry = serde_json::from_str(json).expect("must parse");
++        assert_eq!(entry.vsize(), Some(110));
++    }
+ }
+diff --git a/src/mempool.rs b/src/mempool.rs
+index aa96fd7..e03f0d1 100644
+--- a/src/mempool.rs
++++ b/src/mempool.rs
+@@ -99,7 +99,7 @@ impl MempoolSyncUpdate {
+                     Some(Entry {
+                         txid: *txid,
+                         tx,
+-                        vsize: entry.vsize,
++                        vsize: entry.vsize().expect("checked when the entry was read"),
+                         fee: entry.fees.base,
+                         has_unconfirmed_inputs: !entry.depends.is_empty(),
+                     })
+-- 
+2.43.0
+

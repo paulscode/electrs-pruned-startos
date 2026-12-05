@@ -1,20 +1,17 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 const notes =
-  'Stop, updates and restarts can no longer be held up by a status check ' +
-  'that never finishes: a check still unanswered after two minutes says so, ' +
-  'and no longer keeps the service from stopping. The same problem made ' +
-  'Bitcoin Knots (BLAKE2b) Companion updates hang before its 29.5.0:1. ' +
-  'From 0.11.1:48: keeps indexing the BLAKE2b chain when the Bitcoin Knots (BLAKE2b) ' +
-  'Companion moves to Knots 29.4.3. That release stops serving blocks past ' +
-  'the chain split to any peer that does not say it follows the BLAKE2b ' +
-  'chain, and Electrs did not say so, so it stopped at the last block it ' +
-  'had while still answering wallets. It now says so whenever its node ' +
-  'does. Update this package before updating that node. ' +
-  'Uses version 3.1.0 of the packaging SDK.'
+  'Shows unconfirmed transactions again on a node running Bitcoin Core 32. ' +
+  'Core 32 no longer reports one field of its mempool entries that Electrs ' +
+  'required, so Electrs dropped every entry and wallets saw an empty mempool: ' +
+  'no unconfirmed payments and no fee estimates from it. Electrs now reads ' +
+  'only the fields it uses. Bitcoin Knots nodes were not affected. ' +
+  'Nothing to reindex. ' +
+  'From 0.11.1:49: stop, updates and restarts can no longer be held up by a ' +
+  'status check that never finishes.'
 
 export const current = VersionInfo.of({
-  version: '0.11.1:49',
+  version: '0.11.1:50',
   releaseNotes: {
     en_US: notes,
     es_ES: notes,
