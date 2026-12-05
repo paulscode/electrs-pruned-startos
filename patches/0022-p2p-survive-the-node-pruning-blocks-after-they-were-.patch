@@ -1,0 +1,351 @@
+From 17e2abc8b913147e8a58dc14d8e97782a9d271b5 Mon Sep 17 00:00:00 2001
+From: Paul Lamb <paul@paulscode.com>
+Date: Sat, 5 Dec 2026 15:35:45 -0600
+Subject: [PATCH 22/23] p2p: survive the node pruning blocks after they were
+ requested
+
+A pruned node can prune between electrs reading the prune height and asking for
+the blocks above it, and bitcoind answers a getdata for a pruned block with
+nothing at all. The positional reader then either waited forever or took the
+next block for the skipped one and stopped with "got unexpected block"
+(electrs-pruned#3).
+
+On a pruned node, blocks at or above the prune height are now matched by hash.
+bitcoind serves a getdata in order, so a block that arrives ahead of the one
+expected means the ones between were skipped, and those are fetched the way
+pruned blocks always are. If nothing arrives for 20s the prune height is read
+again and whatever fell below it is fetched that way; a node that is just slow
+gets a second 20s and then the rest go over RPC. Blocks left over from a
+request given up on are dropped, including while waiting for headers, where a
+full block channel would otherwise have stopped the headers from arriving.
+
+Archival nodes keep upstream's reader. Tested against a live pruned regtest
+node (spikes/p2p-pruned/skipping_test.sh), which also shows the old reader
+failing on the same request with "got unexpected block".
+---
+ src/daemon.rs |  18 +++-
+ src/p2p.rs    | 260 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 273 insertions(+), 5 deletions(-)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 8a9b4c3..bbd7ca3 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -568,6 +568,11 @@ enum RetryPolicy {
+ /// own `rpcthreads`, which the packaged node defaults to 16 and will not let you set below 4.
+ const RPC_POOL_SIZE: usize = 4;
+ 
++/// How long a pruned node may send nothing for a requested block before it is asked whether it
++/// pruned the block in the meantime. A node serves an unpruned block from its own disk, so this is
++/// generous, and it is only ever spent when something has already gone wrong.
++const P2P_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
++
+ /// How many pruned blocks to have in flight at once.
+ ///
+ /// Matched to the connection pool so a chunk never waits on itself, and it is the pool rather than
+@@ -1010,7 +1015,18 @@ impl Daemon {
+             }
+             let run = &blockhashes[start..end];
+             if local {
+-                self.p2p.lock().for_blocks(run.iter().copied(), &mut func)?;
++                // Matched by hash rather than position, because the node can prune part of this
++                // run between the prune-height read above and the request (electrs-pruned#3).
++                // Anything it skips is fetched the way the rest of the pruned blocks are.
++                let run_heights = &heights[start..end];
++                self.p2p.lock().for_blocks_skipping(
++                    run,
++                    run_heights,
++                    P2P_SILENCE_TIMEOUT,
++                    || self.retry_rpc("reading prune height", retry, || self.prune_height()),
++                    |i, hash| self.fetch_pruned_block(hash, run_heights[i], retry),
++                    &mut func,
++                )?;
+             } else {
+                 // Several fetches in flight, delivered one at a time in request order.
+                 //
+diff --git a/src/p2p.rs b/src/p2p.rs
+index 62dbaf9..15a35cb 100644
+--- a/src/p2p.rs
++++ b/src/p2p.rs
+@@ -68,10 +68,18 @@ impl Connection {
+     /// Defined as `&mut self` to prevent concurrent invocations (https://github.com/romanz/electrs/pull/526#issuecomment-934685515).
+     pub(crate) fn get_new_headers(&mut self, chain: &Chain) -> Result<Vec<NewHeader>> {
+         self.req_send.send(Request::get_new_headers(chain))?;
+-        let headers = self
+-            .headers_recv
+-            .recv()
+-            .context("failed to get new headers")?;
++        // Blocks still arriving from a request `for_blocks_skipping` gave up on are dropped here.
++        // Left in the channel they would fill it, and the p2p loop, blocked on handing over the
++        // next one, would never get as far as handing over these headers.
++        let headers = loop {
++            select! {
++                recv(self.headers_recv) -> headers => break headers.context("failed to get new headers")?,
++                recv(self.blocks_recv) -> block => {
++                    block.context("failed to get new headers")?;
++                    debug!("dropped a block that arrived after its request was given up on");
++                }
++            }
++        };
+ 
+         debug!("got {} new headers", headers.len());
+         let prev_blockhash = match headers.first() {
+@@ -130,6 +138,144 @@ impl Connection {
+         })
+     }
+ 
++    /// Request the specified blocks and process them in order, tolerating a node that never
++    /// sends some of them. Used on a pruned node only.
++    ///
++    /// bitcoind answers a `getdata` for a block it has pruned with silence: no block and no
++    /// `notfound`. The caller asks only for blocks at or above the prune height it read, but the
++    /// node can prune between that read and this request, which `for_blocks` cannot survive: it
++    /// takes replies by position, so a skipped block either leaves it waiting forever or puts the
++    /// next block in its place, which it rejects as "got unexpected block" (electrs-pruned#3).
++    ///
++    /// Here replies are matched by hash. bitcoind serves a `getdata` in order, so a block that
++    /// arrives ahead of the one expected means the ones between were skipped, and `missing`
++    /// fetches them some other way. If nothing arrives for `timeout`, the prune height is read
++    /// again and `missing` fetches whatever fell below it. A node that has pruned nothing new and
++    /// is just slow gets one more `timeout`, and after that `missing` fetches the rest.
++    /// Anything not asked for, or already delivered, is dropped, including blocks left over from
++    /// an earlier request that this gave up on.
++    pub(crate) fn for_blocks_skipping<F, G, P>(
++        &mut self,
++        blockhashes: &[BlockHash],
++        heights: &[usize],
++        timeout: Duration,
++        mut prune_height: P,
++        mut missing: G,
++        mut func: F,
++    ) -> Result<()>
++    where
++        F: FnMut(BlockHash, SerBlock),
++        G: FnMut(usize, BlockHash) -> Result<SerBlock>,
++        P: FnMut() -> Result<usize>,
++    {
++        self.blocks_duration.observe_duration("total", || {
++            if blockhashes.is_empty() {
++                return Ok(());
++            }
++            let mut stale = 0;
++            while self.blocks_recv.try_recv().is_ok() {
++                stale += 1;
++            }
++            if stale > 0 {
++                debug!("dropped {} blocks left over from an earlier request", stale);
++            }
++            let position: std::collections::HashMap<BlockHash, usize> = blockhashes
++                .iter()
++                .enumerate()
++                .map(|(i, hash)| (*hash, i))
++                .collect();
++            self.blocks_duration.observe_duration("request", || {
++                debug!("loading {} blocks", blockhashes.len());
++                self.req_send.send(Request::get_blocks(blockhashes))
++            })?;
++
++            let mut next = 0;
++            let mut waited = false;
++            while next < blockhashes.len() {
++                let received = self
++                    .blocks_duration
++                    .observe_duration("response", || self.blocks_recv.recv_timeout(timeout));
++                let block = match received {
++                    Ok(block) => block,
++                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
++                        let pruned_to = prune_height()?;
++                        let start = next;
++                        while next < blockhashes.len() && heights[next] < pruned_to {
++                            let block = missing(next, blockhashes[next])?;
++                            let hash = blockhashes[next];
++                            self.blocks_duration
++                                .observe_duration("process", || func(hash, block));
++                            next += 1;
++                        }
++                        if next > start {
++                            info!(
++                                "the node pruned {} block(s) from {} after they were requested; \
++                                 fetched them another way",
++                                next - start,
++                                blockhashes[start]
++                            );
++                            waited = false;
++                        } else if waited {
++                            warn!(
++                                "the node sent nothing for block {} in {}s and has not pruned it; \
++                                 fetching it and the {} after it over RPC",
++                                blockhashes[next],
++                                2 * timeout.as_secs(),
++                                blockhashes.len() - next - 1
++                            );
++                            for (i, &hash) in blockhashes.iter().enumerate().skip(next) {
++                                let block = missing(i, hash)?;
++                                self.blocks_duration
++                                    .observe_duration("process", || func(hash, block));
++                            }
++                            return Ok(());
++                        } else {
++                            waited = true;
++                        }
++                        continue;
++                    }
++                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
++                        bail!(
++                            "failed to get block {}: p2p connection closed",
++                            blockhashes[next]
++                        )
++                    }
++                };
++                let hash = AnyHeader::parse(&block)
++                    .context("peer returned an unparseable block header")?
++                    .block_hash();
++                let pos = match position.get(&hash) {
++                    Some(&pos) if pos >= next => pos,
++                    _ => {
++                        debug!(
++                            "dropped block {}: not asked for, or already delivered",
++                            hash
++                        );
++                        continue;
++                    }
++                };
++                waited = false;
++                if pos > next {
++                    info!(
++                        "the node skipped {} block(s) from {}, so they were probably pruned after \
++                         they were requested; fetching them another way",
++                        pos - next,
++                        blockhashes[next]
++                    );
++                }
++                for (i, &skipped) in blockhashes.iter().enumerate().take(pos).skip(next) {
++                    let block = missing(i, skipped)?;
++                    self.blocks_duration
++                        .observe_duration("process", || func(skipped, block));
++                }
++                self.blocks_duration
++                    .observe_duration("process", || func(hash, block));
++                next = pos + 1;
++            }
++            Ok(())
++        })
++    }
++
+     /// Note: only a single receiver will get the notification (https://github.com/romanz/electrs/pull/526#issuecomment-934687415).
+     pub(crate) fn new_block_notification(&self) -> Receiver<()> {
+         self.new_block_recv.clone()
+@@ -441,4 +587,110 @@ mod tests {
+             }
+         }
+     }
++    /// Against a live pruned regtest node; run by `spikes/p2p-pruned/skipping_test.sh`, which sets
++    /// it up. `ELECTRS_TEST_P2P` is the node's whitebind p2p address and `ELECTRS_TEST_BLOCKS` a
++    /// file of `hash height` lines from the genesis block up, `ELECTRS_TEST_PRUNE_HEIGHT` the
++    /// node's prune height.
++    #[test]
++    #[ignore]
++    fn for_blocks_skipping_against_a_pruned_node() {
++        let addr: SocketAddr = std::env::var("ELECTRS_TEST_P2P").unwrap().parse().unwrap();
++        let prune_height: usize = std::env::var("ELECTRS_TEST_PRUNE_HEIGHT")
++            .unwrap()
++            .parse()
++            .unwrap();
++        let lines = std::fs::read_to_string(std::env::var("ELECTRS_TEST_BLOCKS").unwrap()).unwrap();
++        let (hashes, heights): (Vec<BlockHash>, Vec<usize>) = lines
++            .lines()
++            .map(|l| {
++                let mut f = l.split_whitespace();
++                (
++                    f.next().unwrap().parse::<BlockHash>().unwrap(),
++                    f.next().unwrap().parse::<usize>().unwrap(),
++                )
++            })
++            .unzip();
++        let metrics = Metrics::new("127.0.0.1:0".parse().unwrap()).unwrap();
++        let mut conn = Connection::connect(
++            addr,
++            &metrics,
++            bitcoin::Network::Regtest.magic(),
++            p2p::ServiceFlags::NONE,
++        )
++        .unwrap();
++        let timeout = Duration::from_secs(2);
++
++        // Ask for blocks as if the prune height had been read before the node pruned: a run that
++        // starts below it. Each block must come back once, in order, and only the pruned ones
++        // through `missing`.
++        let run = |conn: &mut Connection, from: usize, to: usize| {
++            let mut delivered = vec![];
++            let mut missed = vec![];
++            let started = Instant::now();
++            conn.for_blocks_skipping(
++                &hashes[from..to],
++                &heights[from..to],
++                timeout,
++                || Ok(prune_height),
++                |i, _| {
++                    missed.push(heights[from + i]);
++                    Ok(vec![])
++                },
++                |hash, _| delivered.push(hash),
++            )
++            .unwrap();
++            assert_eq!(delivered, hashes[from..to].to_vec());
++            (missed, started.elapsed())
++        };
++
++        // Straddling: the node skips the pruned head of the run and serves the rest.
++        let (missed, took) = run(&mut conn, prune_height - 5, prune_height + 5);
++        assert_eq!(missed, (prune_height - 5..prune_height).collect::<Vec<_>>());
++        assert!(
++            took < timeout,
++            "the skip is seen from the next block, without a timeout: {:?}",
++            took
++        );
++
++        // Entirely pruned: nothing comes back, the wait ends, and the re-read prune height covers
++        // the whole run.
++        let (missed, took) = run(&mut conn, prune_height - 8, prune_height);
++        assert_eq!(missed, (prune_height - 8..prune_height).collect::<Vec<_>>());
++        assert!(took >= timeout && took < 2 * timeout, "{:?}", took);
++
++        // A request given up on with its blocks still arriving: more than the channel holds,
++        // never read. Headers must still come through, and so must the next run.
++        conn.req_send
++            .send(Request::get_blocks(
++                &hashes[prune_height..prune_height + 15],
++            ))
++            .unwrap();
++        std::thread::sleep(Duration::from_secs(1));
++        let mut chain = crate::chain::Chain::new(bitcoin::Network::Regtest);
++        let headers = conn.get_new_headers(&chain).unwrap();
++        assert_eq!(headers.len(), hashes.len() - 1);
++        chain.update(headers);
++        conn.req_send
++            .send(Request::get_blocks(
++                &hashes[prune_height..prune_height + 15],
++            ))
++            .unwrap();
++        std::thread::sleep(Duration::from_secs(1));
++        let (missed, _) = run(&mut conn, prune_height + 20, prune_height + 30);
++        assert!(missed.is_empty(), "{:?}", missed);
++
++        // And what this replaces: the positional reader, given the same straddling run, takes the
++        // first served block for the first pruned one.
++        let err = conn
++            .for_blocks(
++                hashes[prune_height - 5..prune_height + 5].to_vec(),
++                |_, _| (),
++            )
++            .unwrap_err();
++        assert!(
++            format!("{:#}", err).contains("got unexpected block"),
++            "{:#}",
++            err
++        );
++    }
+ }
+-- 
+2.43.0
+

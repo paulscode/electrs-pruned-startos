@@ -1,7 +1,7 @@
 From 288b3b77162808d92176e3d5ffd8aac3cf4f7604 Mon Sep 17 00:00:00 2001
 From: JHB <16675200+jharveyb@users.noreply.github.com>
 Date: Wed, 29 Jul 2026 19:05:03 -0400
-Subject: [PATCH 18/18] Update transaction.id_from_pos arg parsing for API
+Subject: [PATCH 18/23] Update transaction.id_from_pos arg parsing for API
  compliance
 
 Backported from upstream 1222d36 (electrs 0.12.0). The block lookup stays

@@ -379,10 +379,62 @@ A removed field breaks a consumer that never read it, so read only what is used.
 **Retire when:** electrs moves to a `bitcoincore-rpc` whose entry type no longer requires the field, or
 to 0.12, which has its own mempool code.
 
+## 0021 — use an archival helper below its tip instead of refusing it
+
+A helper whose tip was below this node's prune height was refused outright. On the BLAKE2b chain that
+threw away the common case: an archival SHA256 node holds every block the two chains share, up to
+961631, and a pruned BLAKE2b node has discarded most of them. The helper is now accepted whatever its
+tip, and the learned ceiling starts just above that tip, so it is never asked for a block it cannot
+have yet. A pruned helper is still refused. Reported with a proposed fix by dskudi (electrs-pruned#2).
+
+**Retire when:** never, while `0008` (the helper) is carried.
+
+## 0022 — survive the node pruning blocks after they were requested
+
+`0001` splits a batch at the prune height before asking, but the node can prune between that read and
+the p2p request, and bitcoind answers a `getdata` for a pruned block with nothing at all. The
+positional reader then either waited forever or took the next block for the skipped one and stopped
+with "got unexpected block" (electrs-pruned#3, dskudi, on a 550 MiB prune target where the window is
+short).
+
+On a pruned node the p2p side of a batch is now matched by hash. bitcoind serves a `getdata` in order,
+so a block that arrives ahead of the one expected means those between were skipped, and they are
+fetched the way pruned blocks always are. If nothing arrives for 20 s the prune height is read again
+and whatever fell below it is fetched that way; a node that is only slow gets a second 20 s and then
+the rest go over RPC. Blocks left over from a request given up on are dropped, including while waiting
+for headers, where a full block channel would otherwise have kept the headers from arriving.
+
+Tested against a live pruned regtest node by `spikes/p2p-pruned/skipping_test.sh` (an ignored test,
+run by that script): a run straddling the prune height recovers at once, a run entirely below it
+after one timeout, and headers still arrive behind an abandoned request. The same script shows the
+old reader failing on the straddling run with "got unexpected block". Archival nodes keep upstream's
+reader.
+
+**Retire when:** never, while this fork serves pruned nodes; upstream refuses them.
+
+## 0023 — stop a pruned-block lookup when its client hangs up or electrs shuts down
+
+A history lookup that needs pruned blocks fetches them one by one, seconds each, and nothing stopped
+it once started. A wallet that disconnected still cost the whole lookup, during which every other
+client and the indexing loop waited behind it (see `0014`), and so did a shutdown (electrs-pruned#5).
+
+Each client now carries a flag its receive loop sets when the connection ends, at once rather than
+through the `Done` event, which waits behind the batch being answered. Lookups for a client check it
+and the exit flag before each pruned block; indexing checks the exit flag. On regtest with every
+pruned fetch slowed to 2 s and about 250 pruned blocks in the history
+(`spikes/harness/hangup_test.sh`): a client hanging up 3 s into the lookup left the next client
+waiting 497 s before and 1.0 s after, and SIGTERM 3 s into a lookup exits in 1.1 s.
+
+A client that shuts down only its sending side and waits for answers (`nc` without `-q0`, as the
+harness used to) looks the same as one that has gone and loses a lookup still running for it.
+Electrum wallets close fully, and the StartOS health probe asks only for `server.banner`.
+
+**Retire when:** never, while `0001` (pruned fetching) is carried.
+
 ## What has tests, and what does not
 
 Each patch carries its own, and every patch in the set builds and passes standalone — 50 tests at
-`0012`, 55 at `0013`, 60 at `0014`, 68 at `0015`, 74 at `0016`, 75 at `0017`, 77 at `0018`, 79 at `0019`, 82 at `0020`. The ones worth knowing about:
+`0012`, 55 at `0013`, 60 at `0014`, 68 at `0015`, 74 at `0016`, 75 at `0017`, 77 at `0018`, 79 at `0019`, 82 at `0020` and at each of `0021` to `0023` (`0022` adds one live-node test, ignored by default). The ones worth knowing about:
 
 | area | covered by |
 | --- | --- |

@@ -1,0 +1,93 @@
+From c08f07f108d6690b62232cb6a4d59a3cba0aa8a6 Mon Sep 17 00:00:00 2001
+From: Paul Lamb <paul@paulscode.com>
+Date: Sat, 5 Dec 2026 12:22:21 -0600
+Subject: [PATCH 21/23] daemon: use an archival helper below its tip instead of
+ refusing it
+
+A helper whose tip was below this node's prune height was refused outright, so
+it would not look like a chain boundary at every height. Starting the learned
+ceiling just above its tip gives the same protection: it is never asked for a
+block it cannot have yet. Below that it serves as usual.
+
+That matters on the BLAKE2b chain: an archival SHA256 node holds all the
+history the two chains share, up to 961631, whatever its tip. Reported with
+this fix by dskudi in paulscode/electrs-pruned#2.
+---
+ src/daemon.rs | 45 ++++++++++++++++++++++++++-------------------
+ 1 file changed, 26 insertions(+), 19 deletions(-)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 3dc5020..8a9b4c3 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -625,20 +625,26 @@ impl Daemon {
+ 
+         // Connect the helper and check it is worth using, once, here rather than per block.
+         //
+-        // Two conditions, and both matter. Archival, because a second pruned node has discarded the
+-        // same history and would answer nothing. And a tip past this node's prune height, because a
+-        // node still syncing has not reached the blocks being asked for and would look like a
+-        // boundary at every height, fixing the ceiling at the bottom and disabling itself.
++        // It must be archival, because a second pruned node has discarded the same history and
++        // would answer nothing; one that is not is dropped with a reason rather than retried: it
++        // is an optimisation, and running without it is the behaviour every other install has.
+         //
+-        // A helper that fails either test is dropped with a reason rather than retried: it is an
+-        // optimisation, and running without it is the behaviour every other install has.
+-        // These two checks are not only sanity filters: they are what makes the learned ceiling in
+-        // `block_from_helper` safe. That ceiling only ever moves down, on the assumption that a
+-        // helper which lacks one block lacks everything above it — true of a helper on a different
+-        // chain, and false of one that is merely behind or pruned. Refusing both here means the
+-        // only remaining reason for a miss is divergence, so the assumption holds. A helper on the
+-        // *same* chain never misses at all, leaves the ceiling at `usize::MAX`, and serves every
+-        // pruned block, which is the best case rather than a special one.
++        // Its tip only bounds what it is asked for. The ceiling starts just above it, so a helper
++        // that is behind, still syncing or on another chain whose tip is below this node's prune
++        // height is never asked for a block it cannot have yet, and still serves everything below.
++        // That matters for the BLAKE2b chain: an archival SHA256 node holds all the history the
++        // two chains share, up to 961631, whatever its tip (electrs-pruned#2). Refusing such a
++        // helper outright, as this once did, threw that away.
++        //
++        // The two together are what make the learned ceiling in `block_from_helper` safe. That
++        // ceiling only ever moves down, on the assumption that a helper which lacks one block
++        // lacks everything above it: true of a helper on a different chain, and false of one that
++        // is merely behind or pruned. Pruned helpers are refused here, and starting below a
++        // helper's tip means "behind" is never asked about, so the only remaining reason for a
++        // miss is divergence and the assumption holds. A helper on the *same* chain and at the tip
++        // never misses at all, and serves every pruned block, which is the best case rather than
++        // a special one.
++        let mut helper_ceiling = usize::MAX;
+         let helper = match (pruned, &config.helper) {
+             (false, _) | (_, None) => None,
+             (true, Some((addr, cookie))) => match connect_helper(*addr, cookie, config) {
+@@ -647,12 +653,13 @@ impl Daemon {
+                         warn!("ignoring the pruned-block helper at {}: it is pruned too, so it holds none of the blocks this node is missing", addr);
+                         None
+                     }
+-                    Ok(h) if (h.blocks as usize) < info.prune_height.unwrap_or(0) as usize => {
+-                        warn!("ignoring the pruned-block helper at {}: it is at height {}, below this node's prune height {}, so it has not reached the blocks being asked for", addr, h.blocks, info.prune_height.unwrap_or(0));
+-                        None
+-                    }
+                     Ok(h) => {
+-                        info!("reading pruned blocks from the archival helper at {} (height {}) before falling back", addr, h.blocks);
++                        helper_ceiling = (h.blocks as usize).saturating_add(1);
++                        if (h.blocks as usize) < info.prune_height.unwrap_or(0) as usize {
++                            info!("reading pruned blocks up to height {} from the archival helper at {}, which is below this node's prune height {}; blocks above it come from the usual source", h.blocks, addr, info.prune_height.unwrap_or(0));
++                        } else {
++                            info!("reading pruned blocks from the archival helper at {} (height {}) before falling back", addr, h.blocks);
++                        }
+                         // Pooled for the same reason as the node's own connections: this is the
+                         // fast path for deep history, so one socket here would cap exactly the
+                         // case the concurrency below exists to serve.
+@@ -709,7 +716,7 @@ impl Daemon {
+             })?,
+             pruned,
+             helper,
+-            helper_ceiling: AtomicUsize::new(usize::MAX),
++            helper_ceiling: AtomicUsize::new(helper_ceiling),
+             exit_flag: exit_flag.clone(),
+         })
+     }
+-- 
+2.43.0
+

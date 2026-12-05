@@ -1,7 +1,7 @@
 From a7a1f578051f1602d6a12203370f61abea3f4f48 Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Tue, 27 Oct 2026 14:00:56 -0500
-Subject: [PATCH] p2p: advertise NODE_BLAKE2B when the node does
+Subject: [PATCH 19/23] p2p: advertise NODE_BLAKE2B when the node does
 
 Knots 29.4.3 hides every block past the chain split from a peer that
 does not advertise NODE_BLAKE2B (knots 18430434ab): headers and blocks

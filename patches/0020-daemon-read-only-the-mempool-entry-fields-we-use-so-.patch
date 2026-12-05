@@ -1,7 +1,7 @@
 From e0dec3bd29ff901c7da38a047e1eae724744c8a5 Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 11:34:35 -0600
-Subject: [PATCH 20/20] daemon: read only the mempool entry fields we use, so
+Subject: [PATCH 20/23] daemon: read only the mempool entry fields we use, so
  Core 32 is not an empty mempool
 
 bitcoincore_rpc::json::GetMempoolEntryResult requires `bip125-replaceable`,

@@ -1,7 +1,7 @@
 From f939873e19113f8bf68b425f032dcde906d0b674 Mon Sep 17 00:00:00 2001
 From: Yuki Kishimoto <yukikishimoto@protonmail.com>
 Date: Sun, 12 Apr 2026 14:40:36 +0200
-Subject: [PATCH 17/18] Fix `server.features` response format
+Subject: [PATCH 17/23] Fix `server.features` response format
 
 The current `server.features` implementation returns an invalid `hosts`
 structure:

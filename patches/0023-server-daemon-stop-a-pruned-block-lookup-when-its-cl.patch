@@ -1,0 +1,523 @@
+From 8ff3a3abfde8758a529858eacdcee9253f754481 Mon Sep 17 00:00:00 2001
+From: Paul Lamb <paul@paulscode.com>
+Date: Sat, 5 Dec 2026 16:22:40 -0600
+Subject: [PATCH 23/23] server, daemon: stop a pruned-block lookup when its
+ client hangs up or electrs shuts down
+
+A history lookup that needs pruned blocks fetches them one by one through the
+proxy, seconds each, and nothing stopped it before it finished. A wallet that
+gave up and disconnected still cost the whole lookup, during which every other
+client and the indexing loop waited, and so did a shutdown (electrs-pruned#5).
+
+Each client now carries a flag its receive loop sets when the connection
+ends, at once rather than through the Done event, which waits behind the batch
+being answered. Block lookups for a client check that flag and the exit flag
+before each pruned block and before each run, and stop with an error. Indexing
+checks the exit flag the same way.
+
+Regtest with each pruned fetch slowed to 2s, ~250 pruned blocks in the
+history: a client hanging up 3s into the lookup left the next client waiting
+497s before, 1.0s after; SIGTERM 3s into a lookup exits in 1.1s.
+
+A client that shuts down only its sending side and waits for answers looks
+the same as one that has gone, and loses a lookup still running for it.
+Electrum wallets close fully. The harness's nc queries did half-close, and now
+hold the connection open instead.
+---
+ src/daemon.rs   | 48 +++++++++++++++++++++++++++++++++++++------
+ src/electrum.rs | 48 ++++++++++++++++++++++++++++++-------------
+ src/server.rs   | 54 ++++++++++++++++++++++++++++++++++++-------------
+ src/status.rs   | 18 +++++++++++++----
+ src/tracker.rs  |  7 +++++--
+ 5 files changed, 135 insertions(+), 40 deletions(-)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index bbd7ca3..4b2fcf5 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -14,7 +14,7 @@ use std::fs::File;
+ use std::io::Read;
+ use std::net::SocketAddr;
+ use std::path::Path;
+-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::mpsc;
+ use std::time::{Duration, Instant};
+ 
+@@ -935,8 +935,13 @@ impl Daemon {
+     }
+ 
+     /// Blocks for serving a client. Retries only briefly — see
+-    /// `RETRY_BUDGET_QUERY`.
+-    pub(crate) fn for_blocks<B, F>(&self, blockhashes: B, func: F) -> Result<()>
++    /// `RETRY_BUDGET_QUERY` — and stops once the client has hung up.
++    pub(crate) fn for_blocks<B, F>(
++        &self,
++        blockhashes: B,
++        hung_up: &AtomicBool,
++        func: F,
++    ) -> Result<()>
+     where
+         B: IntoIterator<Item = BlockHash>,
+         F: FnMut(BlockHash, SerBlock),
+@@ -945,6 +950,7 @@ impl Daemon {
+             blockhashes,
+             func,
+             RetryPolicy::Run(RETRY_BUDGET_QUERY),
++            Some(hung_up),
+         )
+     }
+ 
+@@ -959,10 +965,33 @@ impl Daemon {
+             blockhashes,
+             func,
+             RetryPolicy::PerCall(RETRY_BUDGET_INDEXING),
++            None,
+         )
+     }
+ 
+-    fn for_blocks_with<B, F>(&self, blockhashes: B, mut func: F, policy: RetryPolicy) -> Result<()>
++    /// Whether a pruned-block lookup is still worth continuing: not if electrs is shutting down,
++    /// and not if the client it is for has hung up.
++    ///
++    /// Checked before each pruned block rather than once, because each one can cost seconds and a
++    /// wallet with deep history needs hundreds. Unchecked, a lookup outlived its client, and held
++    /// up shutdown, for as long as the whole history took to fetch (electrs-pruned#5).
++    fn still_wanted(&self, hung_up: Option<&AtomicBool>) -> Result<()> {
++        self.exit_flag
++            .poll()
++            .context("block lookup interrupted by shutdown")?;
++        if hung_up.is_some_and(|h| h.load(Ordering::Relaxed)) {
++            bail!("block lookup abandoned: the client hung up");
++        }
++        Ok(())
++    }
++
++    fn for_blocks_with<B, F>(
++        &self,
++        blockhashes: B,
++        mut func: F,
++        policy: RetryPolicy,
++        hung_up: Option<&AtomicBool>,
++    ) -> Result<()>
+     where
+         B: IntoIterator<Item = BlockHash>,
+         F: FnMut(BlockHash, SerBlock),
+@@ -1008,6 +1037,7 @@ impl Daemon {
+         // streaming in the caller's order without buffering the whole batch.
+         let mut start = 0;
+         while start < blockhashes.len() {
++            self.still_wanted(hung_up)?;
+             let local = heights[start] >= prune_height;
+             let mut end = start + 1;
+             while end < blockhashes.len() && (heights[end] >= prune_height) == local {
+@@ -1024,7 +1054,10 @@ impl Daemon {
+                     run_heights,
+                     P2P_SILENCE_TIMEOUT,
+                     || self.retry_rpc("reading prune height", retry, || self.prune_height()),
+-                    |i, hash| self.fetch_pruned_block(hash, run_heights[i], retry),
++                    |i, hash| {
++                        self.still_wanted(hung_up)?;
++                        self.fetch_pruned_block(hash, run_heights[i], retry)
++                    },
+                     &mut func,
+                 )?;
+             } else {
+@@ -1049,7 +1082,10 @@ impl Daemon {
+                 pipeline(
+                     run,
+                     FETCH_CONCURRENCY,
+-                    |i, &hash| self.fetch_pruned_block(hash, heights[start + i], retry),
++                    |i, &hash| {
++                        self.still_wanted(hung_up)?;
++                        self.fetch_pruned_block(hash, heights[start + i], retry)
++                    },
+                     |&hash, block| {
+                         func(hash, block);
+                         Ok(())
+diff --git a/src/electrum.rs b/src/electrum.rs
+index be29950..802cdba 100644
+--- a/src/electrum.rs
++++ b/src/electrum.rs
+@@ -12,6 +12,7 @@ use std::fmt;
+ use std::iter::FromIterator;
+ use std::net::SocketAddr;
+ use std::str::FromStr;
++use std::sync::{atomic::AtomicBool, Arc};
+ 
+ use crate::{
+     cache::Cache,
+@@ -41,6 +42,19 @@ pub struct Client {
+     /// sent it. Kept because the version rule outlives the handshake: see
+     /// `headerv2::may_serve_headers`.
+     negotiated: Option<&'static str>,
++    /// Set by the server once the client has hung up, so a lookup still running for it can stop
++    /// instead of fetching blocks nobody will read (electrs-pruned#5).
++    hung_up: Arc<AtomicBool>,
++}
++
++impl Client {
++    /// A client whose hang-up is reported through `hung_up`.
++    pub(crate) fn new(hung_up: Arc<AtomicBool>) -> Self {
++        Client {
++            hung_up,
++            ..Default::default()
++        }
++    }
+ }
+ 
+ #[derive(Deserialize)]
+@@ -215,14 +229,17 @@ impl Rpc {
+ 
+     pub fn update_client(&self, client: &mut Client) -> Result<Vec<String>> {
+         let chain = self.tracker.chain();
++        let hung_up = client.hung_up.clone();
+         let mut notifications = client
+             .scripthashes
+             .par_iter_mut()
+             .filter_map(|(scripthash, status)| -> Option<Result<Value>> {
+-                match self
+-                    .tracker
+-                    .update_scripthash_status(status, &self.daemon, &self.cache)
+-                {
++                match self.tracker.update_scripthash_status(
++                    status,
++                    &self.daemon,
++                    &self.cache,
++                    &hung_up,
++                ) {
+                     Ok(true) => Some(Ok(notification(
+                         "blockchain.scripthash.subscribe",
+                         &[json!(scripthash), json!(status.statushash())],
+@@ -318,7 +335,8 @@ impl Rpc {
+                     "{} blockchain.scripthash.get_balance called for unsubscribed scripthash",
+                     UNSUBSCRIBED_QUERY_MESSAGE
+                 );
+-                self.tracker.get_balance(&self.new_status(*scripthash)?)
++                self.tracker
++                    .get_balance(&self.new_status(*scripthash, &client.hung_up)?)
+             }
+         };
+         Ok(json!(balance))
+@@ -336,7 +354,7 @@ impl Rpc {
+                     "{} blockchain.scripthash.get_history called for unsubscribed scripthash",
+                     UNSUBSCRIBED_QUERY_MESSAGE
+                 );
+-                json!(self.new_status(*scripthash)?.get_history())
++                json!(self.new_status(*scripthash, &client.hung_up)?.get_history())
+             }
+         };
+         Ok(history_entries)
+@@ -354,7 +372,8 @@ impl Rpc {
+                     "{} blockchain.scripthash.listunspent called for unsubscribed scripthash",
+                     UNSUBSCRIBED_QUERY_MESSAGE
+                 );
+-                self.tracker.get_unspent(&self.new_status(*scripthash)?)
++                self.tracker
++                    .get_unspent(&self.new_status(*scripthash, &client.hung_up)?)
+             }
+         };
+         Ok(json!(unspent_entries))
+@@ -390,9 +409,10 @@ impl Rpc {
+             .filter(|scripthash| !client.scripthashes.contains_key(scripthash))
+             .collect();
+ 
++        let hung_up = &client.hung_up;
+         let mut results: HashMap<ScriptHash, Result<ScriptHashStatus>> = new_scripthashes
+             .into_par_iter()
+-            .map(|scripthash| (scripthash, self.new_status(scripthash)))
++            .map(|scripthash| (scripthash, self.new_status(scripthash, hung_up)))
+             .collect();
+ 
+         scripthashes.iter().map(move |scripthash| {
+@@ -409,10 +429,10 @@ impl Rpc {
+         })
+     }
+ 
+-    fn new_status(&self, scripthash: ScriptHash) -> Result<ScriptHashStatus> {
++    fn new_status(&self, scripthash: ScriptHash, hung_up: &AtomicBool) -> Result<ScriptHashStatus> {
+         let mut status = ScriptHashStatus::new(scripthash);
+         self.tracker
+-            .update_scripthash_status(&mut status, &self.daemon, &self.cache)?;
++            .update_scripthash_status(&mut status, &self.daemon, &self.cache, hung_up)?;
+         Ok(status)
+     }
+ 
+@@ -451,12 +471,12 @@ impl Rpc {
+         build_result().ok_or(anyhow!("Unexpected `submitpackage` response"))
+     }
+ 
+-    fn transaction_get(&self, args: &TxGetArgs) -> Result<Value> {
++    fn transaction_get(&self, client: &Client, args: &TxGetArgs) -> Result<Value> {
+         let (txid, verbose) = args.into();
+         if verbose {
+             let blockhash = self
+                 .tracker
+-                .lookup_transaction(&self.daemon, txid)?
++                .lookup_transaction(&self.daemon, txid, &client.hung_up)?
+                 .map(|(blockhash, _tx)| blockhash);
+             return self.daemon.get_transaction_info(&txid, blockhash);
+         }
+@@ -471,7 +491,7 @@ impl Rpc {
+         // use internal index to load confirmed transaction
+         if let Some(tx_hex) = self
+             .tracker
+-            .lookup_transaction(&self.daemon, txid)?
++            .lookup_transaction(&self.daemon, txid, &client.hung_up)?
+             .map(|(_blockhash, tx)| tx.to_lower_hex_string())
+         {
+             return Ok(json!(tx_hex));
+@@ -712,7 +732,7 @@ impl Rpc {
+                 Params::TransactionBroadcastPackage(args) => {
+                     self.transaction_broadcast_package(args)
+                 }
+-                Params::TransactionGet(args) => self.transaction_get(args),
++                Params::TransactionGet(args) => self.transaction_get(client, args),
+                 Params::TransactionGetMerkle(args) => self.transaction_get_merkle(args),
+                 Params::TransactionFromPosition(args) => self.transaction_from_pos(args),
+                 Params::Version(args) => self.version(client, args),
+diff --git a/src/server.rs b/src/server.rs
+index 80fe3aa..ca473a4 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -7,6 +7,10 @@ use std::{
+     io::{BufRead, BufReader, Write},
+     iter::once,
+     net::{Shutdown, TcpListener, TcpStream},
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc,
++    },
+     time::Duration,
+ };
+ 
+@@ -37,8 +41,8 @@ struct Peer {
+ }
+ 
+ impl Peer {
+-    fn new(id: usize, stream: TcpStream) -> Self {
+-        let client = Client::default();
++    fn new(id: usize, stream: TcpStream, hung_up: Arc<AtomicBool>) -> Self {
++        let client = Client::new(hung_up);
+         Self { id, client, stream }
+     }
+ 
+@@ -174,8 +178,11 @@ struct Event {
+     msg: Message,
+ }
+ 
++/// A connection just accepted, and the flag its receive loop sets when the client hangs up.
++type Opened = (TcpStream, Arc<AtomicBool>);
++
+ enum Message {
+-    New(TcpStream),
++    New(TcpStream, Arc<AtomicBool>),
+     Request(String),
+     Done,
+ }
+@@ -212,9 +219,9 @@ fn handle_events(rpc: &Rpc, peers: &mut HashMap<usize, Peer>, events: Vec<Event>
+     let mut working: Vec<(Peer, Vec<String>, bool)> = vec![];
+     for (peer_id, messages) in events_by_peer {
+         let (opened, lines, done) = fold_messages(messages);
+-        for stream in opened {
++        for (stream, hung_up) in opened {
+             debug!("{}: connected", peer_id);
+-            peers.insert(peer_id, Peer::new(peer_id, stream));
++            peers.insert(peer_id, Peer::new(peer_id, stream, hung_up));
+         }
+         // Absent from the map means an unknown peer: nothing to answer, nothing to remove.
+         if let Some(peer) = peers.remove(&peer_id) {
+@@ -277,13 +284,13 @@ fn outcome(sent: &Result<()>, done: bool) -> Outcome {
+ /// Split out of `handle_events` so the two ordering rules it carries can be tested without a
+ /// live `Rpc`: requests keep the order they arrived in, and a disconnect discards whatever was
+ /// queued behind it.
+-fn fold_messages(messages: Vec<Message>) -> (Vec<TcpStream>, Vec<String>, bool) {
++fn fold_messages(messages: Vec<Message>) -> (Vec<Opened>, Vec<String>, bool) {
+     let mut opened = vec![];
+     let mut lines = vec![];
+     let mut done = false;
+     for msg in messages {
+         match msg {
+-            Message::New(stream) => opened.push(stream),
++            Message::New(stream, hung_up) => opened.push((stream, hung_up)),
+             Message::Request(line) => lines.push(line),
+             Message::Done => {
+                 done = true;
+@@ -323,10 +330,27 @@ fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Read one client's requests until it hangs up.
++///
++/// The hang-up is also set on a flag the client's `Client` holds, at once rather than only through
++/// the `Done` event, because that event waits in the queue behind any batch still being answered.
++/// A lookup in that batch polls the flag and stops (electrs-pruned#5). A client that only shuts
++/// down its sending side and still waits for answers looks the same as one that has gone, so it
++/// loses a lookup that was still running; Electrum clients do not do that.
+ fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Result<()> {
+-    let msg = Message::New(stream.try_clone()?);
++    let hung_up = Arc::new(AtomicBool::new(false));
++    let msg = Message::New(stream.try_clone()?, hung_up.clone());
+     server_tx.send(Event { peer_id, msg })?;
++    let result = recv_lines(peer_id, stream, &server_tx);
++    hung_up.store(true, Ordering::Relaxed);
++    result?;
++    debug!("{}: disconnected", peer_id);
++    let msg = Message::Done;
++    server_tx.send(Event { peer_id, msg })?;
++    Ok(())
++}
+ 
++fn recv_lines(peer_id: usize, stream: &TcpStream, server_tx: &Sender<Event>) -> Result<()> {
+     let mut first_line = true;
+     for line in BufReader::new(stream).lines() {
+         if let Err(e) = &line {
+@@ -340,10 +364,6 @@ fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Re
+         server_tx.send(Event { peer_id, msg })?;
+         first_line = false;
+     }
+-
+-    debug!("{}: disconnected", peer_id);
+-    let msg = Message::Done;
+-    server_tx.send(Event { peer_id, msg })?;
+     Ok(())
+ }
+ 
+@@ -385,7 +405,10 @@ mod tests {
+         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+ 
+-        let (opened, lines, done) = fold_messages(vec![Message::New(stream), request("version")]);
++        let (opened, lines, done) = fold_messages(vec![
++            Message::New(stream, std::sync::Arc::default()),
++            request("version"),
++        ]);
+         assert_eq!(opened.len(), 1);
+         assert_eq!(lines, vec!["version"]);
+         assert!(!done);
+@@ -427,7 +450,10 @@ mod tests {
+         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+ 
+-        let (opened, lines, done) = fold_messages(vec![Message::New(stream), Message::Done]);
++        let (opened, lines, done) = fold_messages(vec![
++            Message::New(stream, std::sync::Arc::default()),
++            Message::Done,
++        ]);
+         assert_eq!(opened.len(), 1);
+         assert!(lines.is_empty());
+         assert!(done);
+diff --git a/src/status.rs b/src/status.rs
+index 58ce9d7..e96598b 100644
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -9,6 +9,7 @@ use rayon::prelude::*;
+ use serde::ser::{Serialize, Serializer};
+ 
+ use std::convert::TryFrom;
++use std::sync::atomic::AtomicBool;
+ use std::{
+     collections::{BTreeMap, HashMap, HashSet},
+     ops::ControlFlow,
+@@ -313,7 +314,13 @@ impl ScriptHashStatus {
+     }
+ 
+     /// Apply `func` only on the new blocks (to be fetched via p2p interface).
+-    fn for_new_blocks<B, F>(&self, blockhashes: B, daemon: &Daemon, func: F) -> Result<()>
++    fn for_new_blocks<B, F>(
++        &self,
++        blockhashes: B,
++        daemon: &Daemon,
++        hung_up: &AtomicBool,
++        func: F,
++    ) -> Result<()>
+     where
+         B: IntoIterator<Item = BlockHash>,
+         F: FnMut(BlockHash, SerBlock),
+@@ -322,6 +329,7 @@ impl ScriptHashStatus {
+             blockhashes
+                 .into_iter()
+                 .filter(|blockhash| !self.confirmed.contains_key(blockhash)),
++            hung_up,
+             func,
+         )
+     }
+@@ -333,13 +341,14 @@ impl ScriptHashStatus {
+         index: &Index,
+         daemon: &Daemon,
+         cache: &Cache,
++        hung_up: &AtomicBool,
+         outpoints: &mut HashSet<OutPoint>,
+     ) -> Result<HashMap<BlockHash, Vec<TxEntry>>> {
+         // Will be updated during the following block scans
+         let mut result = HashMap::<BlockHash, HashMap<usize, TxEntry>>::new();
+ 
+         let funding_blockhashes = index.limit_result(index.filter_by_funding(self.scripthash))?;
+-        self.for_new_blocks(funding_blockhashes, daemon, |blockhash, block| {
++        self.for_new_blocks(funding_blockhashes, daemon, hung_up, |blockhash, block| {
+             let block_entries = result.entry(blockhash).or_default(); // the block may already exist
+ 
+             // extract relevant funding transactions
+@@ -360,7 +369,7 @@ impl ScriptHashStatus {
+             .par_iter() // use rayon for concurrent index lookups
+             .flat_map_iter(|outpoint| index.filter_by_spending(*outpoint))
+             .collect();
+-        self.for_new_blocks(spending_blockhashes, daemon, |blockhash, block| {
++        self.for_new_blocks(spending_blockhashes, daemon, hung_up, |blockhash, block| {
+             let block_entries = result.entry(blockhash).or_default(); // the block may already exist
+ 
+             // extract relevant spending transactions
+@@ -430,12 +439,13 @@ impl ScriptHashStatus {
+         mempool: &Mempool,
+         daemon: &Daemon,
+         cache: &Cache,
++        hung_up: &AtomicBool,
+     ) -> Result<()> {
+         let mut outpoints: HashSet<OutPoint> = self.confirmed_outpoints(index.chain());
+ 
+         let new_tip = index.chain().tip();
+         if self.tip != new_tip {
+-            let update = self.sync_confirmed(index, daemon, cache, &mut outpoints)?;
++            let update = self.sync_confirmed(index, daemon, cache, hung_up, &mut outpoints)?;
+             self.confirmed.extend(update); // add new blocks to the map
+             self.tip = new_tip;
+         }
+diff --git a/src/tracker.rs b/src/tracker.rs
+index 2273880..6351e48 100644
+--- a/src/tracker.rs
++++ b/src/tracker.rs
+@@ -1,4 +1,5 @@
+ use std::ops::ControlFlow;
++use std::sync::atomic::AtomicBool;
+ 
+ use anyhow::{Context, Result};
+ use bitcoin::{BlockHash, Txid};
+@@ -98,9 +99,10 @@ impl Tracker {
+         status: &mut ScriptHashStatus,
+         daemon: &Daemon,
+         cache: &Cache,
++        hung_up: &AtomicBool,
+     ) -> Result<bool> {
+         let prev_statushash = status.statushash();
+-        status.sync(&self.index, &self.mempool, daemon, cache)?;
++        status.sync(&self.index, &self.mempool, daemon, cache, hung_up)?;
+         Ok(prev_statushash != status.statushash())
+     }
+ 
+@@ -112,11 +114,12 @@ impl Tracker {
+         &self,
+         daemon: &Daemon,
+         txid: Txid,
++        hung_up: &AtomicBool,
+     ) -> Result<Option<(BlockHash, Box<[u8]>)>> {
+         // Note: there are two blocks with coinbase transactions having same txid (see BIP-30)
+         let blockhashes = self.index.filter_by_txid(txid);
+         let mut result = None;
+-        daemon.for_blocks(blockhashes, |blockhash, block| {
++        daemon.for_blocks(blockhashes, hung_up, |blockhash, block| {
+             if result.is_some() {
+                 return; // keep first matching transaction
+             }
+-- 
+2.43.0
+
