@@ -1,4 +1,4 @@
-From f645c8bbc5aa5a07df40d0d019ba1dcaed42bffc Mon Sep 17 00:00:00 2001
+From 323c0f08696640d60c30b2684a4b053f0dfdf154 Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 16:22:40 -0600
 Subject: [PATCH 23/23] server, daemon: stop a pruned-block lookup when its
@@ -24,15 +24,15 @@ the same as one that has gone, and loses a lookup still running for it.
 Electrum wallets close fully. The harness's nc queries did half-close, and now
 hold the connection open instead.
 ---
- src/daemon.rs   | 48 +++++++++++++++++++++++++++++++++++++------
- src/electrum.rs | 48 ++++++++++++++++++++++++++++++-------------
- src/server.rs   | 54 ++++++++++++++++++++++++++++++++++++-------------
- src/status.rs   | 18 +++++++++++++----
- src/tracker.rs  |  7 +++++--
- 5 files changed, 135 insertions(+), 40 deletions(-)
+ src/daemon.rs   | 79 ++++++++++++++++++++++++++++++++++++++++++++-----
+ src/electrum.rs | 54 +++++++++++++++++++++++----------
+ src/server.rs   | 60 +++++++++++++++++++++++++++----------
+ src/status.rs   | 18 ++++++++---
+ src/tracker.rs  |  7 +++--
+ 5 files changed, 175 insertions(+), 43 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index 607eb0a..5ccc5f2 100644
+index c21a352..2ab77b1 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
 @@ -14,7 +14,7 @@ use std::fs::File;
@@ -44,7 +44,33 @@ index 607eb0a..5ccc5f2 100644
  use std::sync::mpsc;
  use std::time::{Duration, Instant};
  
-@@ -937,8 +937,13 @@ impl Daemon {
+@@ -568,6 +568,25 @@ enum RetryPolicy {
+ /// own `rpcthreads`, which the packaged node defaults to 16 and will not let you set below 4.
+ const RPC_POOL_SIZE: usize = 4;
+ 
++/// A block lookup stopped because the client it was for has gone (electrs-pruned#5). Its own type
++/// so the places that log failures can tell this ordinary event from a fault.
++#[derive(Debug)]
++pub(crate) struct ClientHungUp;
++
++impl std::fmt::Display for ClientHungUp {
++    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++        write!(f, "block lookup abandoned: the client hung up")
++    }
++}
++
++impl std::error::Error for ClientHungUp {}
++
++/// Whether an error is, at bottom, a lookup abandoned for a client that hung up.
++pub(crate) fn is_client_hung_up(err: &anyhow::Error) -> bool {
++    err.chain()
++        .any(|cause| cause.downcast_ref::<ClientHungUp>().is_some())
++}
++
+ /// How long a pruned node may send nothing for a requested block before it is asked whether it
+ /// pruned the block in the meantime. A node serves an unpruned block from its own disk, so this is
+ /// generous, and it is only ever spent when something has already gone wrong.
+@@ -940,8 +959,13 @@ impl Daemon {
      }
  
      /// Blocks for serving a client. Retries only briefly — see
@@ -60,7 +86,7 @@ index 607eb0a..5ccc5f2 100644
      where
          B: IntoIterator<Item = BlockHash>,
          F: FnMut(BlockHash, SerBlock),
-@@ -947,6 +952,7 @@ impl Daemon {
+@@ -950,6 +974,7 @@ impl Daemon {
              blockhashes,
              func,
              RetryPolicy::Run(RETRY_BUDGET_QUERY),
@@ -68,7 +94,7 @@ index 607eb0a..5ccc5f2 100644
          )
      }
  
-@@ -961,10 +967,33 @@ impl Daemon {
+@@ -964,10 +989,33 @@ impl Daemon {
              blockhashes,
              func,
              RetryPolicy::PerCall(RETRY_BUDGET_INDEXING),
@@ -88,7 +114,7 @@ index 607eb0a..5ccc5f2 100644
 +            .poll()
 +            .context("block lookup interrupted by shutdown")?;
 +        if hung_up.is_some_and(|h| h.load(Ordering::Relaxed)) {
-+            bail!("block lookup abandoned: the client hung up");
++            return Err(ClientHungUp.into());
 +        }
 +        Ok(())
 +    }
@@ -103,7 +129,7 @@ index 607eb0a..5ccc5f2 100644
      where
          B: IntoIterator<Item = BlockHash>,
          F: FnMut(BlockHash, SerBlock),
-@@ -1010,6 +1039,7 @@ impl Daemon {
+@@ -1013,6 +1061,7 @@ impl Daemon {
          // streaming in the caller's order without buffering the whole batch.
          let mut start = 0;
          while start < blockhashes.len() {
@@ -111,7 +137,7 @@ index 607eb0a..5ccc5f2 100644
              let local = heights[start] >= prune_height;
              let mut end = start + 1;
              while end < blockhashes.len() && (heights[end] >= prune_height) == local {
-@@ -1033,7 +1063,10 @@ impl Daemon {
+@@ -1036,7 +1085,10 @@ impl Daemon {
                          pipeline(
                              &run[range],
                              FETCH_CONCURRENCY,
@@ -123,7 +149,7 @@ index 607eb0a..5ccc5f2 100644
                              |&hash, block| {
                                  deliver(hash, block);
                                  Ok(())
-@@ -1064,7 +1097,10 @@ impl Daemon {
+@@ -1067,7 +1119,10 @@ impl Daemon {
                  pipeline(
                      run,
                      FETCH_CONCURRENCY,
@@ -135,8 +161,34 @@ index 607eb0a..5ccc5f2 100644
                      |&hash, block| {
                          func(hash, block);
                          Ok(())
+@@ -1294,6 +1349,13 @@ where
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn a_hang_up_is_recognised_through_added_context() {
++        let err = anyhow::Error::from(ClientHungUp).context("fetching history");
++        assert!(is_client_hung_up(&err));
++        assert!(!is_client_hung_up(&anyhow::anyhow!("some other failure")));
++    }
++
+     /// The `localservices` values the two chains' nodes report: Knots on the BLAKE2b chain sets
+     /// NODE_BLAKE2B (1 << 28) beside NETWORK, WITNESS and NETWORK_LIMITED; a SHA256 node does not.
+     #[test]
+@@ -1308,7 +1370,10 @@ mod tests {
+         assert_eq!(p2p_services("not hex"), p2p::ServiceFlags::NONE);
+     }
+ 
+-    use super::{Amount, BlockHeaderHeight, BlockTxids, BlockchainInfo, MempoolEntry};
++    use super::{
++        is_client_hung_up, Amount, BlockHeaderHeight, BlockTxids, BlockchainInfo, ClientHungUp,
++        MempoolEntry,
++    };
+ 
+     /// A Knots node on a BLAKE2b chain omits `difficulty` entirely (knots#420). Deserializing
+     /// through `bitcoincore-rpc`'s own type fails here, which is what took indexers down when
 diff --git a/src/electrum.rs b/src/electrum.rs
-index be29950..802cdba 100644
+index be29950..339384d 100644
 --- a/src/electrum.rs
 +++ b/src/electrum.rs
 @@ -12,6 +12,7 @@ use std::fmt;
@@ -276,8 +328,21 @@ index be29950..802cdba 100644
                  Params::TransactionGetMerkle(args) => self.transaction_get_merkle(args),
                  Params::TransactionFromPosition(args) => self.transaction_from_pos(args),
                  Params::Version(args) => self.version(client, args),
+@@ -807,7 +827,11 @@ impl Call {
+         match result {
+             Ok(value) => result_msg(&self.id, value),
+             Err(err) => {
+-                warn!("RPC {} failed: {:#}", self.method, err);
++                if crate::daemon::is_client_hung_up(&err) {
++                    debug!("RPC {} stopped: {:#}", self.method, err);
++                } else {
++                    warn!("RPC {} failed: {:#}", self.method, err);
++                }
+                 match err
+                     .downcast_ref::<bitcoincore_rpc::Error>()
+                     .and_then(extract_bitcoind_error)
 diff --git a/src/server.rs b/src/server.rs
-index 80fe3aa..ca473a4 100644
+index 80fe3aa..16bd969 100644
 --- a/src/server.rs
 +++ b/src/server.rs
 @@ -7,6 +7,10 @@ use std::{
@@ -302,7 +367,20 @@ index 80fe3aa..ca473a4 100644
          Self { id, client, stream }
      }
  
-@@ -174,8 +178,11 @@ struct Event {
+@@ -153,7 +157,11 @@ fn notify_peers(rpc: &Rpc, peers: HashMap<usize, Peer>) -> HashMap<usize, Peer>
+                 // for reasons that are not all faults: on a chain with v2 headers a client that
+                 // negotiated below 1.8 is disconnected deliberately, and "failed to notify" alone
+                 // sends whoever reads the log hunting a bug that is not there.
+-                error!("failed to notify peer {}: {:#}", peer.id, e);
++                if crate::daemon::is_client_hung_up(&e) {
++                    debug!("{}: hung up while being notified: {:#}", peer.id, e);
++                } else {
++                    error!("failed to notify peer {}: {:#}", peer.id, e);
++                }
+                 peer.disconnect();
+                 None
+             }
+@@ -174,8 +182,11 @@ struct Event {
      msg: Message,
  }
  
@@ -315,7 +393,7 @@ index 80fe3aa..ca473a4 100644
      Request(String),
      Done,
  }
-@@ -212,9 +219,9 @@ fn handle_events(rpc: &Rpc, peers: &mut HashMap<usize, Peer>, events: Vec<Event>
+@@ -212,9 +223,9 @@ fn handle_events(rpc: &Rpc, peers: &mut HashMap<usize, Peer>, events: Vec<Event>
      let mut working: Vec<(Peer, Vec<String>, bool)> = vec![];
      for (peer_id, messages) in events_by_peer {
          let (opened, lines, done) = fold_messages(messages);
@@ -327,7 +405,7 @@ index 80fe3aa..ca473a4 100644
          }
          // Absent from the map means an unknown peer: nothing to answer, nothing to remove.
          if let Some(peer) = peers.remove(&peer_id) {
-@@ -277,13 +284,13 @@ fn outcome(sent: &Result<()>, done: bool) -> Outcome {
+@@ -277,13 +288,13 @@ fn outcome(sent: &Result<()>, done: bool) -> Outcome {
  /// Split out of `handle_events` so the two ordering rules it carries can be tested without a
  /// live `Rpc`: requests keep the order they arrived in, and a disconnect discards whatever was
  /// queued behind it.
@@ -343,7 +421,7 @@ index 80fe3aa..ca473a4 100644
              Message::Request(line) => lines.push(line),
              Message::Done => {
                  done = true;
-@@ -323,10 +330,27 @@ fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
+@@ -323,10 +334,27 @@ fn accept_loop(listener: TcpListener, server_tx: Sender<Event>) -> Result<()> {
      Ok(())
  }
  
@@ -358,13 +436,13 @@ index 80fe3aa..ca473a4 100644
 -    let msg = Message::New(stream.try_clone()?);
 +    let hung_up = Arc::new(AtomicBool::new(false));
 +    let msg = Message::New(stream.try_clone()?, hung_up.clone());
-     server_tx.send(Event { peer_id, msg })?;
++    server_tx.send(Event { peer_id, msg })?;
 +    let result = recv_lines(peer_id, stream, &server_tx);
 +    hung_up.store(true, Ordering::Relaxed);
 +    result?;
 +    debug!("{}: disconnected", peer_id);
 +    let msg = Message::Done;
-+    server_tx.send(Event { peer_id, msg })?;
+     server_tx.send(Event { peer_id, msg })?;
 +    Ok(())
 +}
  
@@ -372,7 +450,7 @@ index 80fe3aa..ca473a4 100644
      let mut first_line = true;
      for line in BufReader::new(stream).lines() {
          if let Err(e) = &line {
-@@ -340,10 +364,6 @@ fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Re
+@@ -340,10 +368,6 @@ fn recv_loop(peer_id: usize, stream: &TcpStream, server_tx: Sender<Event>) -> Re
          server_tx.send(Event { peer_id, msg })?;
          first_line = false;
      }
@@ -383,7 +461,7 @@ index 80fe3aa..ca473a4 100644
      Ok(())
  }
  
-@@ -385,7 +405,10 @@ mod tests {
+@@ -385,7 +409,10 @@ mod tests {
          let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
          let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
  
@@ -395,7 +473,7 @@ index 80fe3aa..ca473a4 100644
          assert_eq!(opened.len(), 1);
          assert_eq!(lines, vec!["version"]);
          assert!(!done);
-@@ -427,7 +450,10 @@ mod tests {
+@@ -427,7 +454,10 @@ mod tests {
          let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
          let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
  

@@ -1,4 +1,4 @@
-From 1823d834b259eab9c6741995ad451364310b464c Mon Sep 17 00:00:00 2001
+From 0693a222b2736fe7ca1420aa42e75ef1cf87e624 Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 15:35:45 -0600
 Subject: [PATCH 22/23] p2p: survive the node pruning blocks after they were
@@ -23,12 +23,12 @@ Archival nodes keep upstream's reader. Tested against a live pruned regtest
 node (spikes/p2p-pruned/skipping_test.sh), which also shows the old reader
 failing on the same request with "got unexpected block".
 ---
- src/daemon.rs |  31 +++++-
- src/p2p.rs    | 260 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 286 insertions(+), 5 deletions(-)
+ src/daemon.rs |  31 ++++-
+ src/p2p.rs    | 335 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 361 insertions(+), 5 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index 53864d8..607eb0a 100644
+index 437db1b..c21a352 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
 @@ -568,6 +568,11 @@ enum RetryPolicy {
@@ -43,7 +43,7 @@ index 53864d8..607eb0a 100644
  /// How many pruned blocks to have in flight at once.
  ///
  /// Matched to the connection pool so a chunk never waits on itself, and it is the pool rather than
-@@ -1012,7 +1017,31 @@ impl Daemon {
+@@ -1015,7 +1020,31 @@ impl Daemon {
              }
              let run = &blockhashes[start..end];
              if local {
@@ -77,10 +77,26 @@ index 53864d8..607eb0a 100644
                  // Several fetches in flight, delivered one at a time in request order.
                  //
 diff --git a/src/p2p.rs b/src/p2p.rs
-index 62dbaf9..a1946e4 100644
+index 62dbaf9..885de5f 100644
 --- a/src/p2p.rs
 +++ b/src/p2p.rs
-@@ -68,10 +68,18 @@ impl Connection {
+@@ -59,6 +59,15 @@ pub(crate) struct Connection {
+     headers_recv: Receiver<Vec<AnyHeader>>,
+     new_block_recv: Receiver<()>,
+ 
++    /// Blocks a request given up on may still send, by hash and count. bitcoind keeps serving a
++    /// `getdata` after electrs stops reading it, so they arrive ahead of the next request's, and
++    /// a reconnecting wallet usually asks for the same blocks again. Taken by position, an old
++    /// copy would look like a block arriving early and mark everything before it as skipped.
++    /// Counted down as they arrive and cleared once the next request's own blocks arrive, since
++    /// the node serves requests in order; a block it pruned instead never arrives, and clearing
++    /// is what keeps that from lingering.
++    abandoned: std::collections::HashMap<BlockHash, usize>,
++
+     blocks_duration: Histogram,
+ }
+ 
+@@ -68,10 +77,21 @@ impl Connection {
      /// Defined as `&mut self` to prevent concurrent invocations (https://github.com/romanz/electrs/pull/526#issuecomment-934685515).
      pub(crate) fn get_new_headers(&mut self, chain: &Chain) -> Result<Vec<NewHeader>> {
          self.req_send.send(Request::get_new_headers(chain))?;
@@ -95,7 +111,10 @@ index 62dbaf9..a1946e4 100644
 +            select! {
 +                recv(self.headers_recv) -> headers => break headers.context("failed to get new headers")?,
 +                recv(self.blocks_recv) -> block => {
-+                    block.context("failed to get new headers")?;
++                    let block = block.context("failed to get new headers")?;
++                    if let Ok(header) = AnyHeader::parse(&block) {
++                        take_abandoned(&mut self.abandoned, header.block_hash());
++                    }
 +                    debug!("dropped a block that arrived after its request was given up on");
 +                }
 +            }
@@ -103,7 +122,7 @@ index 62dbaf9..a1946e4 100644
  
          debug!("got {} new headers", headers.len());
          let prev_blockhash = match headers.first() {
-@@ -130,6 +138,141 @@ impl Connection {
+@@ -130,6 +150,167 @@ impl Connection {
          })
      }
  
@@ -141,12 +160,20 @@ index 62dbaf9..a1946e4 100644
 +        G: FnMut(std::ops::Range<usize>, &mut dyn FnMut(BlockHash, SerBlock)) -> Result<()>,
 +        P: FnMut() -> Result<usize>,
 +    {
-+        self.blocks_duration.observe_duration("total", || {
++        // How far the node is done with this request: every block before this has either arrived or
++        // been found pruned, so it will not arrive later. Outside the closure so the exit below can
++        // see it, whichever way it left. Not the same as how far delivery got: a block that has
++        // arrived but waits on the skipped ones before it is done with too.
++        let mut unsent_from = 0;
++        let result = self.blocks_duration.observe_duration("total", || {
 +            if blockhashes.is_empty() {
 +                return Ok(());
 +            }
 +            let mut stale = 0;
-+            while self.blocks_recv.try_recv().is_ok() {
++            while let Ok(block) = self.blocks_recv.try_recv() {
++                if let Ok(header) = AnyHeader::parse(&block) {
++                    take_abandoned(&mut self.abandoned, header.block_hash());
++                }
 +                stale += 1;
 +            }
 +            if stale > 0 {
@@ -178,6 +205,7 @@ index 62dbaf9..a1946e4 100644
 +                        while next < blockhashes.len() && heights[next] < pruned_to {
 +                            next += 1;
 +                        }
++                        unsent_from = next;
 +                        missing(start..next, &mut func)?;
 +                        if next > start {
 +                            info!(
@@ -211,6 +239,13 @@ index 62dbaf9..a1946e4 100644
 +                let hash = AnyHeader::parse(&block)
 +                    .context("peer returned an unparseable block header")?
 +                    .block_hash();
++                if take_abandoned(&mut self.abandoned, hash) {
++                    debug!(
++                        "dropped block {}: left over from a request given up on",
++                        hash
++                    );
++                    continue;
++                }
 +                let pos = match positions
 +                    .get(&hash)
 +                    .and_then(|all| all.iter().copied().find(|&pos| pos >= next))
@@ -225,6 +260,10 @@ index 62dbaf9..a1946e4 100644
 +                    }
 +                };
 +                waited = false;
++                unsent_from = pos + 1;
++                // This request's own blocks have started, so the node has finished with every
++                // earlier one, and whatever is still counted there was pruned instead of sent.
++                self.abandoned.clear();
 +                if pos > next {
 +                    info!(
 +                        "the node skipped {} block(s) from {}, so they were probably pruned after \
@@ -239,13 +278,53 @@ index 62dbaf9..a1946e4 100644
 +                next = pos + 1;
 +            }
 +            Ok(())
-+        })
++        });
++        // Left early, by an error or by fetching the rest another way: the node may still send
++        // every block it is not done with.
++        for hash in blockhashes.iter().skip(unsent_from) {
++            *self.abandoned.entry(*hash).or_default() += 1;
++        }
++        result
 +    }
 +
      /// Note: only a single receiver will get the notification (https://github.com/romanz/electrs/pull/526#issuecomment-934687415).
      pub(crate) fn new_block_notification(&self) -> Receiver<()> {
          self.new_block_recv.clone()
-@@ -441,4 +584,113 @@ mod tests {
+@@ -317,6 +498,7 @@ impl Connection {
+             blocks_recv,
+             headers_recv,
+             new_block_recv,
++            abandoned: std::collections::HashMap::new(),
+             blocks_duration,
+         })
+     }
+@@ -419,6 +601,25 @@ impl Decodable for RawNetworkMessage {
+ 
+ /// `duration_to_seconds` converts Duration to seconds.
+ #[inline]
++/// Count a block down against `Connection::abandoned`, returning whether it was one of theirs.
++/// A free function rather than a method so it can run inside a closure that has other fields of
++/// the connection borrowed.
++fn take_abandoned(
++    abandoned: &mut std::collections::HashMap<BlockHash, usize>,
++    hash: BlockHash,
++) -> bool {
++    match abandoned.get_mut(&hash) {
++        Some(n) => {
++            *n -= 1;
++            if *n == 0 {
++                abandoned.remove(&hash);
++            }
++            true
++        }
++        None => false,
++    }
++}
++
+ pub fn duration_to_seconds(d: Duration) -> f64 {
+     let nanos = f64::from(d.subsec_nanos()) / 1e9;
+     d.as_secs() as f64 + nanos
+@@ -441,4 +642,130 @@ mod tests {
              }
          }
      }
@@ -343,6 +422,23 @@ index 62dbaf9..a1946e4 100644
 +        std::thread::sleep(Duration::from_secs(1));
 +        let (missed, _) = run(&mut conn, prune_height + 20, prune_height + 30);
 +        assert!(missed.is_empty(), "{:?}", missed);
++
++        // A request that fails partway, with more of its blocks still coming than the channel
++        // holds, then the same request again, as a wallet reconnecting would send it. The old
++        // copies must not be taken for the new ones arriving early: only the pruned five go
++        // through `missing`.
++        let failed = conn.for_blocks_skipping(
++            &hashes[prune_height - 5..prune_height + 30],
++            &heights[prune_height - 5..prune_height + 30],
++            timeout,
++            || Ok(prune_height),
++            |_, _| bail!("given up on"),
++            |_, _| (),
++        );
++        assert!(failed.is_err());
++        let (missed, took) = run(&mut conn, prune_height - 5, prune_height + 30);
++        assert_eq!(missed, (prune_height - 5..prune_height).collect::<Vec<_>>());
++        assert!(took < timeout, "{:?}", took);
 +
 +        // And what this replaces: the positional reader, given the same straddling run, takes the
 +        // first served block for the first pruned one.

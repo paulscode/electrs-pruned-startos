@@ -1,4 +1,4 @@
-From eb6e745f6cf360491c4ba41dddf8b938196dff58 Mon Sep 17 00:00:00 2001
+From e03a01183ae983e18d7cb0f7d62436a9b8a33c91 Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 12:22:21 -0600
 Subject: [PATCH 21/23] daemon: use an archival helper below its tip instead of
@@ -13,14 +13,14 @@ That matters on the BLAKE2b chain: an archival SHA256 node holds all the
 history the two chains share, up to 961631, whatever its tip. Reported with
 this fix by dskudi in paulscode/electrs-pruned#2.
 ---
- src/daemon.rs | 47 ++++++++++++++++++++++++++++-------------------
- 1 file changed, 28 insertions(+), 19 deletions(-)
+ src/daemon.rs | 50 +++++++++++++++++++++++++++++++-------------------
+ 1 file changed, 31 insertions(+), 19 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index 3dc5020..53864d8 100644
+index 3dc5020..437db1b 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
-@@ -625,20 +625,28 @@ impl Daemon {
+@@ -625,20 +625,31 @@ impl Daemon {
  
          // Connect the helper and check it is worth using, once, here rather than per block.
          //
@@ -53,16 +53,19 @@ index 3dc5020..53864d8 100644
 +        // The two together are what make the learned ceiling in `block_from_helper` safe. That
 +        // ceiling only ever moves down, on the assumption that a helper which lacks one block
 +        // lacks everything above it: true of a helper on a different chain, and false of one that
-+        // is merely behind or pruned. Pruned helpers are refused here, and starting below a
-+        // helper's tip means "behind" is never asked about, so the only remaining reason for a
-+        // miss is divergence and the assumption holds. A helper on the *same* chain and at the tip
-+        // never misses at all, and serves every pruned block, which is the best case rather than
-+        // a special one.
++        // is merely behind or pruned. Pruned helpers are refused here. A helper whose tip is below
++        // the prune height starts with its ceiling just above that tip, so it is not asked about
++        // blocks it is behind on. One past the prune height has every block pruned at startup, so
++        // the only miss left there is divergence. What remains is a helper past the prune height
++        // that later falls behind the node's rising prune height: a miss then lowers the ceiling
++        // as if it were divergence, which costs speed (those blocks go to peers) and nothing else.
++        // A helper on the *same* chain and at the tip never misses at all, and serves every pruned
++        // block, which is the best case rather than a special one.
 +        let mut helper_ceiling = usize::MAX;
          let helper = match (pruned, &config.helper) {
              (false, _) | (_, None) => None,
              (true, Some((addr, cookie))) => match connect_helper(*addr, cookie, config) {
-@@ -647,12 +655,13 @@ impl Daemon {
+@@ -647,12 +658,13 @@ impl Daemon {
                          warn!("ignoring the pruned-block helper at {}: it is pruned too, so it holds none of the blocks this node is missing", addr);
                          None
                      }
@@ -81,7 +84,7 @@ index 3dc5020..53864d8 100644
                          // Pooled for the same reason as the node's own connections: this is the
                          // fast path for deep history, so one socket here would cap exactly the
                          // case the concurrency below exists to serve.
-@@ -709,7 +718,7 @@ impl Daemon {
+@@ -709,7 +721,7 @@ impl Daemon {
              })?,
              pruned,
              helper,

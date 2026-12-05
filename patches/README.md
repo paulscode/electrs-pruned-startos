@@ -403,14 +403,25 @@ so a block that arrives ahead of the one expected means those between were skipp
 fetched the way pruned blocks always are, several at once through the same window. Several at once
 matters: while they are fetched the node's remaining replies fill the channel and the p2p loop waits,
 pings included, and a whole pruned block file fetched one after another could outlast the node's
-20-minute ping timeout. A hash asked for twice is matched to its next position, not its last. If nothing arrives for 20 s the prune height is read again
+20-minute ping timeout. A hash asked for twice is matched to its next position, not its last.
+The 40 s fallback is not that case: those blocks are not pruned, so the node serves them from its
+own disk through the proxy in milliseconds. Only blocks the node pruned mid-request go to peers, and
+that is a block file or two at most.
+
+A request given up on, by an error, a hang-up or the fallback, leaves the node still sending its
+blocks, and they arrive ahead of the next request's. A wallet reconnecting usually asks for the same
+blocks, so an old copy taken by position would look like a block arriving early and send everything
+before it to be fetched again. The connection now remembers what an abandoned request may still
+send and drops exactly those, clearing the record once the next request's own blocks arrive. If nothing arrives for 20 s the prune height is read again
 and whatever fell below it is fetched that way; a node that is only slow gets a second 20 s and then
 the rest go over RPC. Blocks left over from a request given up on are dropped, including while waiting
 for headers, where a full block channel would otherwise have kept the headers from arriving.
 
 Tested against a live pruned regtest node by `spikes/p2p-pruned/skipping_test.sh` (an ignored test,
 run by that script): a run straddling the prune height recovers at once, a run entirely below it
-after one timeout, and headers still arrive behind an abandoned request. The same script shows the
+after one timeout, headers still arrive behind an abandoned request, and a request repeated after
+one that failed partway, with more of its blocks in flight than the channel holds, fetches only the
+truly pruned blocks another way. The same script shows the
 old reader failing on the straddling run with "got unexpected block". Archival nodes keep upstream's
 reader.
 
@@ -433,12 +444,15 @@ A client that shuts down only its sending side and waits for answers (`nc` witho
 harness used to) looks the same as one that has gone and loses a lookup still running for it.
 Electrum wallets close fully, and the StartOS health probe asks only for `server.banner`.
 
+A lookup stopped this way is an ordinary event, not a fault, so it is its own error type and is
+logged at debug rather than as a failed request or a failed notification.
+
 **Retire when:** never, while `0001` (pruned fetching) is carried.
 
 ## What has tests, and what does not
 
 Each patch carries its own, and every patch in the set builds and passes standalone — 50 tests at
-`0012`, 55 at `0013`, 60 at `0014`, 68 at `0015`, 74 at `0016`, 75 at `0017`, 77 at `0018`, 79 at `0019`, 82 at `0020` and at each of `0021` to `0023` (`0022` adds one live-node test, ignored by default). The ones worth knowing about:
+`0012`, 55 at `0013`, 60 at `0014`, 68 at `0015`, 74 at `0016`, 75 at `0017`, 77 at `0018`, 79 at `0019`, 82 at `0020`, `0021` and `0022`, 83 at `0023` (`0022` adds one live-node test, ignored by default). The ones worth knowing about:
 
 | area | covered by |
 | --- | --- |
