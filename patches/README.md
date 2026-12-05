@@ -384,8 +384,9 @@ to 0.12, which has its own mempool code.
 A helper whose tip was below this node's prune height was refused outright. On the BLAKE2b chain that
 threw away the common case: an archival SHA256 node holds every block the two chains share, up to
 961631, and a pruned BLAKE2b node has discarded most of them. The helper is now accepted whatever its
-tip, and the learned ceiling starts just above that tip, so it is never asked for a block it cannot
-have yet. A pruned helper is still refused. Reported with a proposed fix by dskudi (electrs-pruned#2).
+tip. When that tip is below the prune height the learned ceiling starts just above it, so it is never
+asked for a block it cannot have yet; a helper already past the prune height starts with no ceiling,
+as before. A pruned helper is still refused. Reported with a proposed fix by dskudi (electrs-pruned#2).
 
 **Retire when:** never, while `0008` (the helper) is carried.
 
@@ -399,7 +400,10 @@ short).
 
 On a pruned node the p2p side of a batch is now matched by hash. bitcoind serves a `getdata` in order,
 so a block that arrives ahead of the one expected means those between were skipped, and they are
-fetched the way pruned blocks always are. If nothing arrives for 20 s the prune height is read again
+fetched the way pruned blocks always are, several at once through the same window. Several at once
+matters: while they are fetched the node's remaining replies fill the channel and the p2p loop waits,
+pings included, and a whole pruned block file fetched one after another could outlast the node's
+20-minute ping timeout. A hash asked for twice is matched to its next position, not its last. If nothing arrives for 20 s the prune height is read again
 and whatever fell below it is fetched that way; a node that is only slow gets a second 20 s and then
 the rest go over RPC. Blocks left over from a request given up on are dropped, including while waiting
 for headers, where a full block channel would otherwise have kept the headers from arriving.

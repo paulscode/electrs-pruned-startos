@@ -1,4 +1,4 @@
-From 17e2abc8b913147e8a58dc14d8e97782a9d271b5 Mon Sep 17 00:00:00 2001
+From 1823d834b259eab9c6741995ad451364310b464c Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 15:35:45 -0600
 Subject: [PATCH 22/23] p2p: survive the node pruning blocks after they were
@@ -23,12 +23,12 @@ Archival nodes keep upstream's reader. Tested against a live pruned regtest
 node (spikes/p2p-pruned/skipping_test.sh), which also shows the old reader
 failing on the same request with "got unexpected block".
 ---
- src/daemon.rs |  18 +++-
+ src/daemon.rs |  31 +++++-
  src/p2p.rs    | 260 +++++++++++++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 273 insertions(+), 5 deletions(-)
+ 2 files changed, 286 insertions(+), 5 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index 8a9b4c3..bbd7ca3 100644
+index 53864d8..607eb0a 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
 @@ -568,6 +568,11 @@ enum RetryPolicy {
@@ -43,7 +43,7 @@ index 8a9b4c3..bbd7ca3 100644
  /// How many pruned blocks to have in flight at once.
  ///
  /// Matched to the connection pool so a chunk never waits on itself, and it is the pool rather than
-@@ -1010,7 +1015,18 @@ impl Daemon {
+@@ -1012,7 +1017,31 @@ impl Daemon {
              }
              let run = &blockhashes[start..end];
              if local {
@@ -57,14 +57,27 @@ index 8a9b4c3..bbd7ca3 100644
 +                    run_heights,
 +                    P2P_SILENCE_TIMEOUT,
 +                    || self.retry_rpc("reading prune height", retry, || self.prune_height()),
-+                    |i, hash| self.fetch_pruned_block(hash, run_heights[i], retry),
++                    |range: std::ops::Range<usize>,
++                     deliver: &mut dyn FnMut(BlockHash, SerBlock)| {
++                        // Through the same window as the pruned runs below, for the same reason.
++                        let offset = range.start;
++                        pipeline(
++                            &run[range],
++                            FETCH_CONCURRENCY,
++                            |i, &hash| self.fetch_pruned_block(hash, run_heights[offset + i], retry),
++                            |&hash, block| {
++                                deliver(hash, block);
++                                Ok(())
++                            },
++                        )
++                    },
 +                    &mut func,
 +                )?;
              } else {
                  // Several fetches in flight, delivered one at a time in request order.
                  //
 diff --git a/src/p2p.rs b/src/p2p.rs
-index 62dbaf9..15a35cb 100644
+index 62dbaf9..a1946e4 100644
 --- a/src/p2p.rs
 +++ b/src/p2p.rs
 @@ -68,10 +68,18 @@ impl Connection {
@@ -90,7 +103,7 @@ index 62dbaf9..15a35cb 100644
  
          debug!("got {} new headers", headers.len());
          let prev_blockhash = match headers.first() {
-@@ -130,6 +138,144 @@ impl Connection {
+@@ -130,6 +138,141 @@ impl Connection {
          })
      }
  
@@ -105,7 +118,11 @@ index 62dbaf9..15a35cb 100644
 +    ///
 +    /// Here replies are matched by hash. bitcoind serves a `getdata` in order, so a block that
 +    /// arrives ahead of the one expected means the ones between were skipped, and `missing`
-+    /// fetches them some other way. If nothing arrives for `timeout`, the prune height is read
++    /// fetches them some other way, handing each to the callback it is given, in order. It is
++    /// given a range rather than one block at a time so it can fetch several at once: while it
++    /// works, the node's remaining replies fill the channel and the p2p loop waits, pings
++    /// included, so a whole pruned block file fetched one block after another could outlast the
++    /// node's ping timeout. If nothing arrives for `timeout`, the prune height is read
 +    /// again and `missing` fetches whatever fell below it. A node that has pruned nothing new and
 +    /// is just slow gets one more `timeout`, and after that `missing` fetches the rest.
 +    /// Anything not asked for, or already delivered, is dropped, including blocks left over from
@@ -121,7 +138,7 @@ index 62dbaf9..15a35cb 100644
 +    ) -> Result<()>
 +    where
 +        F: FnMut(BlockHash, SerBlock),
-+        G: FnMut(usize, BlockHash) -> Result<SerBlock>,
++        G: FnMut(std::ops::Range<usize>, &mut dyn FnMut(BlockHash, SerBlock)) -> Result<()>,
 +        P: FnMut() -> Result<usize>,
 +    {
 +        self.blocks_duration.observe_duration("total", || {
@@ -135,11 +152,13 @@ index 62dbaf9..15a35cb 100644
 +            if stale > 0 {
 +                debug!("dropped {} blocks left over from an earlier request", stale);
 +            }
-+            let position: std::collections::HashMap<BlockHash, usize> = blockhashes
-+                .iter()
-+                .enumerate()
-+                .map(|(i, hash)| (*hash, i))
-+                .collect();
++            // Every position of each hash, ascending, so a hash asked for twice is matched to its
++            // next position rather than its last, which would mark everything between as skipped.
++            let mut positions: std::collections::HashMap<BlockHash, Vec<usize>> =
++                std::collections::HashMap::new();
++            for (i, hash) in blockhashes.iter().enumerate() {
++                positions.entry(*hash).or_default().push(i);
++            }
 +            self.blocks_duration.observe_duration("request", || {
 +                debug!("loading {} blocks", blockhashes.len());
 +                self.req_send.send(Request::get_blocks(blockhashes))
@@ -157,12 +176,9 @@ index 62dbaf9..15a35cb 100644
 +                        let pruned_to = prune_height()?;
 +                        let start = next;
 +                        while next < blockhashes.len() && heights[next] < pruned_to {
-+                            let block = missing(next, blockhashes[next])?;
-+                            let hash = blockhashes[next];
-+                            self.blocks_duration
-+                                .observe_duration("process", || func(hash, block));
 +                            next += 1;
 +                        }
++                        missing(start..next, &mut func)?;
 +                        if next > start {
 +                            info!(
 +                                "the node pruned {} block(s) from {} after they were requested; \
@@ -179,12 +195,7 @@ index 62dbaf9..15a35cb 100644
 +                                2 * timeout.as_secs(),
 +                                blockhashes.len() - next - 1
 +                            );
-+                            for (i, &hash) in blockhashes.iter().enumerate().skip(next) {
-+                                let block = missing(i, hash)?;
-+                                self.blocks_duration
-+                                    .observe_duration("process", || func(hash, block));
-+                            }
-+                            return Ok(());
++                            return missing(next..blockhashes.len(), &mut func);
 +                        } else {
 +                            waited = true;
 +                        }
@@ -200,8 +211,11 @@ index 62dbaf9..15a35cb 100644
 +                let hash = AnyHeader::parse(&block)
 +                    .context("peer returned an unparseable block header")?
 +                    .block_hash();
-+                let pos = match position.get(&hash) {
-+                    Some(&pos) if pos >= next => pos,
++                let pos = match positions
++                    .get(&hash)
++                    .and_then(|all| all.iter().copied().find(|&pos| pos >= next))
++                {
++                    Some(pos) => pos,
 +                    _ => {
 +                        debug!(
 +                            "dropped block {}: not asked for, or already delivered",
@@ -219,11 +233,7 @@ index 62dbaf9..15a35cb 100644
 +                        blockhashes[next]
 +                    );
 +                }
-+                for (i, &skipped) in blockhashes.iter().enumerate().take(pos).skip(next) {
-+                    let block = missing(i, skipped)?;
-+                    self.blocks_duration
-+                        .observe_duration("process", || func(skipped, block));
-+                }
++                missing(next..pos, &mut func)?;
 +                self.blocks_duration
 +                    .observe_duration("process", || func(hash, block));
 +                next = pos + 1;
@@ -235,7 +245,7 @@ index 62dbaf9..15a35cb 100644
      /// Note: only a single receiver will get the notification (https://github.com/romanz/electrs/pull/526#issuecomment-934687415).
      pub(crate) fn new_block_notification(&self) -> Receiver<()> {
          self.new_block_recv.clone()
-@@ -441,4 +587,110 @@ mod tests {
+@@ -441,4 +584,113 @@ mod tests {
              }
          }
      }
@@ -284,9 +294,12 @@ index 62dbaf9..15a35cb 100644
 +                &heights[from..to],
 +                timeout,
 +                || Ok(prune_height),
-+                |i, _| {
-+                    missed.push(heights[from + i]);
-+                    Ok(vec![])
++                |range: std::ops::Range<usize>, deliver: &mut dyn FnMut(BlockHash, SerBlock)| {
++                    for i in range {
++                        missed.push(heights[from + i]);
++                        deliver(hashes[from + i], vec![]);
++                    }
++                    Ok(())
 +                },
 +                |hash, _| delivered.push(hash),
 +            )

@@ -1,4 +1,4 @@
-From 8ff3a3abfde8758a529858eacdcee9253f754481 Mon Sep 17 00:00:00 2001
+From f645c8bbc5aa5a07df40d0d019ba1dcaed42bffc Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 16:22:40 -0600
 Subject: [PATCH 23/23] server, daemon: stop a pruned-block lookup when its
@@ -32,7 +32,7 @@ hold the connection open instead.
  5 files changed, 135 insertions(+), 40 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index bbd7ca3..4b2fcf5 100644
+index 607eb0a..5ccc5f2 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
 @@ -14,7 +14,7 @@ use std::fs::File;
@@ -44,7 +44,7 @@ index bbd7ca3..4b2fcf5 100644
  use std::sync::mpsc;
  use std::time::{Duration, Instant};
  
-@@ -935,8 +935,13 @@ impl Daemon {
+@@ -937,8 +937,13 @@ impl Daemon {
      }
  
      /// Blocks for serving a client. Retries only briefly — see
@@ -60,7 +60,7 @@ index bbd7ca3..4b2fcf5 100644
      where
          B: IntoIterator<Item = BlockHash>,
          F: FnMut(BlockHash, SerBlock),
-@@ -945,6 +950,7 @@ impl Daemon {
+@@ -947,6 +952,7 @@ impl Daemon {
              blockhashes,
              func,
              RetryPolicy::Run(RETRY_BUDGET_QUERY),
@@ -68,7 +68,7 @@ index bbd7ca3..4b2fcf5 100644
          )
      }
  
-@@ -959,10 +965,33 @@ impl Daemon {
+@@ -961,10 +967,33 @@ impl Daemon {
              blockhashes,
              func,
              RetryPolicy::PerCall(RETRY_BUDGET_INDEXING),
@@ -103,7 +103,7 @@ index bbd7ca3..4b2fcf5 100644
      where
          B: IntoIterator<Item = BlockHash>,
          F: FnMut(BlockHash, SerBlock),
-@@ -1008,6 +1037,7 @@ impl Daemon {
+@@ -1010,6 +1039,7 @@ impl Daemon {
          // streaming in the caller's order without buffering the whole batch.
          let mut start = 0;
          while start < blockhashes.len() {
@@ -111,19 +111,19 @@ index bbd7ca3..4b2fcf5 100644
              let local = heights[start] >= prune_height;
              let mut end = start + 1;
              while end < blockhashes.len() && (heights[end] >= prune_height) == local {
-@@ -1024,7 +1054,10 @@ impl Daemon {
-                     run_heights,
-                     P2P_SILENCE_TIMEOUT,
-                     || self.retry_rpc("reading prune height", retry, || self.prune_height()),
--                    |i, hash| self.fetch_pruned_block(hash, run_heights[i], retry),
-+                    |i, hash| {
-+                        self.still_wanted(hung_up)?;
-+                        self.fetch_pruned_block(hash, run_heights[i], retry)
-+                    },
-                     &mut func,
-                 )?;
-             } else {
-@@ -1049,7 +1082,10 @@ impl Daemon {
+@@ -1033,7 +1063,10 @@ impl Daemon {
+                         pipeline(
+                             &run[range],
+                             FETCH_CONCURRENCY,
+-                            |i, &hash| self.fetch_pruned_block(hash, run_heights[offset + i], retry),
++                            |i, &hash| {
++                                self.still_wanted(hung_up)?;
++                                self.fetch_pruned_block(hash, run_heights[offset + i], retry)
++                            },
+                             |&hash, block| {
+                                 deliver(hash, block);
+                                 Ok(())
+@@ -1064,7 +1097,10 @@ impl Daemon {
                  pipeline(
                      run,
                      FETCH_CONCURRENCY,

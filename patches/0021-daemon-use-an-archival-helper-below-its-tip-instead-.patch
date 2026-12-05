@@ -1,4 +1,4 @@
-From c08f07f108d6690b62232cb6a4d59a3cba0aa8a6 Mon Sep 17 00:00:00 2001
+From eb6e745f6cf360491c4ba41dddf8b938196dff58 Mon Sep 17 00:00:00 2001
 From: Paul Lamb <paul@paulscode.com>
 Date: Sat, 5 Dec 2026 12:22:21 -0600
 Subject: [PATCH 21/23] daemon: use an archival helper below its tip instead of
@@ -13,14 +13,14 @@ That matters on the BLAKE2b chain: an archival SHA256 node holds all the
 history the two chains share, up to 961631, whatever its tip. Reported with
 this fix by dskudi in paulscode/electrs-pruned#2.
 ---
- src/daemon.rs | 45 ++++++++++++++++++++++++++-------------------
- 1 file changed, 26 insertions(+), 19 deletions(-)
+ src/daemon.rs | 47 ++++++++++++++++++++++++++++-------------------
+ 1 file changed, 28 insertions(+), 19 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index 3dc5020..8a9b4c3 100644
+index 3dc5020..53864d8 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
-@@ -625,20 +625,26 @@ impl Daemon {
+@@ -625,20 +625,28 @@ impl Daemon {
  
          // Connect the helper and check it is worth using, once, here rather than per block.
          //
@@ -41,9 +41,11 @@ index 3dc5020..8a9b4c3 100644
 -        // only remaining reason for a miss is divergence, so the assumption holds. A helper on the
 -        // *same* chain never misses at all, leaves the ceiling at `usize::MAX`, and serves every
 -        // pruned block, which is the best case rather than a special one.
-+        // Its tip only bounds what it is asked for. The ceiling starts just above it, so a helper
-+        // that is behind, still syncing or on another chain whose tip is below this node's prune
-+        // height is never asked for a block it cannot have yet, and still serves everything below.
++        // Its tip only bounds what it is asked for, and only when that tip is below this node's
++        // prune height. Then the ceiling starts just above it, so a helper that is behind, still
++        // syncing or on another chain is never asked for a block it cannot have yet, and still
++        // serves everything below. A helper already past the prune height starts with no ceiling,
++        // as before, so one on the same chain keeps serving blocks pruned after electrs started.
 +        // That matters for the BLAKE2b chain: an archival SHA256 node holds all the history the
 +        // two chains share, up to 961631, whatever its tip (electrs-pruned#2). Refusing such a
 +        // helper outright, as this once did, threw that away.
@@ -60,7 +62,7 @@ index 3dc5020..8a9b4c3 100644
          let helper = match (pruned, &config.helper) {
              (false, _) | (_, None) => None,
              (true, Some((addr, cookie))) => match connect_helper(*addr, cookie, config) {
-@@ -647,12 +653,13 @@ impl Daemon {
+@@ -647,12 +655,13 @@ impl Daemon {
                          warn!("ignoring the pruned-block helper at {}: it is pruned too, so it holds none of the blocks this node is missing", addr);
                          None
                      }
@@ -70,8 +72,8 @@ index 3dc5020..8a9b4c3 100644
 -                    }
                      Ok(h) => {
 -                        info!("reading pruned blocks from the archival helper at {} (height {}) before falling back", addr, h.blocks);
-+                        helper_ceiling = (h.blocks as usize).saturating_add(1);
 +                        if (h.blocks as usize) < info.prune_height.unwrap_or(0) as usize {
++                            helper_ceiling = (h.blocks as usize).saturating_add(1);
 +                            info!("reading pruned blocks up to height {} from the archival helper at {}, which is below this node's prune height {}; blocks above it come from the usual source", h.blocks, addr, info.prune_height.unwrap_or(0));
 +                        } else {
 +                            info!("reading pruned blocks from the archival helper at {} (height {}) before falling back", addr, h.blocks);
@@ -79,7 +81,7 @@ index 3dc5020..8a9b4c3 100644
                          // Pooled for the same reason as the node's own connections: this is the
                          // fast path for deep history, so one socket here would cap exactly the
                          // case the concurrency below exists to serve.
-@@ -709,7 +716,7 @@ impl Daemon {
+@@ -709,7 +718,7 @@ impl Daemon {
              })?,
              pruned,
              helper,
