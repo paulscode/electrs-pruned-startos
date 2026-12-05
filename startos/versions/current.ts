@@ -1,17 +1,24 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 const notes =
-  'Shows unconfirmed transactions again on a node running Bitcoin Core 32. ' +
-  'Core 32 no longer reports one field of its mempool entries that Electrs ' +
-  'required, so Electrs dropped every entry and wallets saw an empty mempool: ' +
-  'no unconfirmed payments and no fee estimates from it. Electrs now reads ' +
-  'only the fields it uses. Bitcoin Knots nodes were not affected. ' +
+  'Survives the node pruning blocks while Electrs is reading them. On a small ' +
+  'prune target the node could discard a block between Electrs checking what ' +
+  'it still holds and asking for it, and the node answers that with silence, ' +
+  'so indexing either stalled for good or stopped with "got unexpected block". ' +
+  'Electrs now notices the gap and fetches those blocks the way it fetches ' +
+  'any pruned block. ' +
+  'A wallet that disconnects in the middle of a slow lookup no longer holds ' +
+  'up every other wallet and the indexer until that lookup finishes, and ' +
+  'stopping the service no longer waits for one either. ' +
+  'An archival pruned-block helper whose chain ends below this node\'s prune ' +
+  'height, such as a SHA256 node helping a BLAKE2b one, is now used for the ' +
+  'blocks it does have instead of being refused. ' +
   'Nothing to reindex. ' +
-  'From 0.11.1:49: stop, updates and restarts can no longer be held up by a ' +
-  'status check that never finishes.'
+  'From 0.11.1:50: shows unconfirmed transactions again on a node running ' +
+  'Bitcoin Core 32.'
 
 export const current = VersionInfo.of({
-  version: '0.11.1:50',
+  version: '0.11.1:51',
   releaseNotes: {
     en_US: notes,
     es_ES: notes,
