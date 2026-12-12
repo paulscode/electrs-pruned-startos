@@ -10,7 +10,7 @@ const notes =
   'A wallet that disconnects in the middle of a slow lookup no longer holds ' +
   'up every other wallet and the indexer until that lookup finishes, and ' +
   'stopping the service no longer waits for one either. ' +
-  'An archival pruned-block helper whose chain ends below this node\'s prune ' +
+  "An archival pruned-block helper whose chain ends below this node's prune " +
   'height, such as a SHA256 node helping a BLAKE2b one, is now used for the ' +
   'blocks it does have instead of being refused. ' +
   'Nothing to reindex. ' +
